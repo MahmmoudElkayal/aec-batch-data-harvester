@@ -34,11 +34,12 @@ namespace AEC_Batch_Data_Haravester.Extraction
         public static int Run(string manifestPath)
         {
             IReadOnlyList<BatchEntry> entries = BatchManifest.ReadFile(manifestPath);
-            string outputFolder = HarvestOptions.ResolveOutputFolder();
-            var formatter = new CsvFormatter();
-            var attributeFormatter = new AttributeCsvFormatter();
-            var marker = new CurrentDrawingMarker(
-                Path.Combine(outputFolder, HarvestOptions.StatusFolderName));
+            HarvestProcessSettings settings = HarvestOptions.ResolveProcessSettings();
+            string outputFolder = settings.OutputFolder;
+            string statusFolder = Path.Combine(outputFolder, HarvestOptions.StatusFolderName);
+            var formatter = new CsvFormatter(settings.ExcelSafe);
+            var attributeFormatter = new AttributeCsvFormatter(settings.ExcelSafe);
+            var marker = new CurrentDrawingMarker(statusFolder);
 
             // A marker left by a previous run cannot belong to this one.
             marker.Clear();
@@ -49,17 +50,24 @@ namespace AEC_Batch_Data_Haravester.Extraction
 
             foreach (BatchEntry entry in entries)
             {
-                marker.Mark(entry.Key);
-
                 var stopwatch = Stopwatch.StartNew();
                 try
                 {
-                    HarvestOptions options = HarvestOptions.FromKey(entry.Key);
+                    marker.Mark(entry.Key);
+
+                    HarvestOptions options = HarvestOptions.FromKey(entry.Key, settings);
+                    var reporter = new FileStatusReporter(options);
+
+                    // Clear any previous verdict before re-harvesting (e.g., on schema bump)
+                    // so a timeout mid-run leaves the drawing unreported rather than matching
+                    // a stale .ok and misblaming a sibling drawing.
+                    reporter.Clear();
+
                     HarvestResult result = HarvestOne(entry, options, formatter, attributeFormatter);
 
                     stopwatch.Stop();
 
-                    new FileStatusReporter(options).Success(
+                    reporter.Success(
                         Path.GetFileName(entry.Path),
                         string.Format(
                             CultureInfo.InvariantCulture,
@@ -87,6 +95,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
                     stopwatch.Stop();
                     Fail(
                         entry,
+                        settings,
                         string.Format(
                             CultureInfo.InvariantCulture,
                             "AutoCAD error: {0} (ErrorStatus.{1})",
@@ -100,6 +109,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
                     stopwatch.Stop();
                     Fail(
                         entry,
+                        settings,
                         string.Format(
                             CultureInfo.InvariantCulture,
                             ".NET error: {0}: {1}",
@@ -115,7 +125,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
                 }
             }
 
-            WriteSummary(outputFolder, entries.Count, ok, failed, engineMs);
+            WriteSummary(statusFolder, entries.Count, ok, failed, engineMs);
 
             return failed;
         }
@@ -136,6 +146,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
             // rather than reading a file that is being changed underneath us.
             using var db = new Database(buildDefaultDrawing: false, noDocument: true);
             db.ReadDwgFile(entry.Path, FileShare.Read, allowCPConversion: true, password: "");
+            db.CloseInput(closeFile: true);
 
             using var sink = new CsvRowSink(options, formatter, attributeFormatter);
             HarvestResult result = new DrawingScanner(Registry, Resolver, options.IncludeNestedBlocks)
@@ -146,11 +157,16 @@ namespace AEC_Batch_Data_Haravester.Extraction
             return result;
         }
 
-        private static void Fail(BatchEntry entry, string message, string? detail, long elapsedMs)
+        private static void Fail(
+            BatchEntry entry,
+            HarvestProcessSettings settings,
+            string message,
+            string? detail,
+            long elapsedMs)
         {
             try
             {
-                new FileStatusReporter(HarvestOptions.FromKey(entry.Key))
+                new FileStatusReporter(HarvestOptions.FromKey(entry.Key, settings))
                     .Failure(Path.GetFileName(entry.Path), message, detail, elapsedMs);
             }
             catch (System.Exception)
@@ -161,23 +177,11 @@ namespace AEC_Batch_Data_Haravester.Extraction
         }
 
         private static void WriteSummary(
-            string outputFolder, int drawings, int ok, int failed, long engineMs)
+            string statusFolder, int drawings, int ok, int failed, long engineMs)
         {
-            try
-            {
-                string statusFolder = Path.Combine(outputFolder, HarvestOptions.StatusFolderName);
-                Directory.CreateDirectory(statusFolder);
-
-                File.WriteAllText(
-                    Path.Combine(statusFolder, HarvestOptions.BatchSummaryFileName),
-                    BatchSummaryJson.Build(drawings, ok, failed, engineMs));
-            }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
+            BatchSummaryJson.WriteAtomic(
+                Path.Combine(statusFolder, HarvestOptions.BatchSummaryFileName),
+                BatchSummaryJson.Build(drawings, ok, failed, engineMs));
         }
     }
 }

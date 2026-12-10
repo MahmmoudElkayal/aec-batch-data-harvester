@@ -111,11 +111,19 @@ namespace AEC_Batch_Data_Haravester.Reporting
         }
 
         /// <summary>Escapes the five characters JSON requires, plus control characters.</summary>
-        internal static string Escape(string value)
+        internal static string Escape(string? value)
         {
-            var sb = new StringBuilder(value.Length + 8);
+            if (string.IsNullOrEmpty(value))
+            {
+                // A null drawing name, unit or message is a caller mistake, not a reason
+                // for the status payload to throw where it is written while unwinding.
+                return string.Empty;
+            }
 
-            foreach (char c in value)
+            string text = value!;
+            var sb = new StringBuilder(text.Length + 8);
+
+            foreach (char c in text)
             {
                 switch (c)
                 {

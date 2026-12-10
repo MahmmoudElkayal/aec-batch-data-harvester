@@ -268,14 +268,16 @@ try {
     # cause and the fix, not just "ACAD_PROXY_ENTITY=3" in a list of skipped classes.
     $proxyRoot = Join-Path $env:TEMP ('aec-proxy-' + [guid]::NewGuid().ToString('N'))
     try {
+        $schemaSource = [System.IO.File]::ReadAllText((Join-Path $Root 'AEC_Batch_Data_Haravester.Core\Core\HarvestSchema.cs'))
+        $schemaVer = [int][regex]::Match($schemaSource, 'const\s+int\s+Version\s*=\s*(\d+)').Groups[1].Value
         $proxyRows   = Join-Path $proxyRoot 'Output\_rows'
         $proxyStatus = Join-Path $proxyRoot 'Output\_status'
         New-Item -ItemType Directory -Path $proxyRows, $proxyStatus -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $proxyRows 'k.csv'), "x`r`n")
         [System.IO.File]::WriteAllText((Join-Path $proxyRows 'k.attributes.csv'), "x`r`n")
         [System.IO.File]::WriteAllText((Join-Path $proxyStatus 'k.ok'),
-            '{"ok":true,"schema":4,"tool":"test","rows":1,"attributes":0,"ms":5,' +
-            '"unsupported":{"ACAD_PROXY_ENTITY":3}}')
+            ('{"ok":true,"schema":' + $schemaVer + ',"tool":"test","rows":1,"attributes":0,"ms":5,' +
+            '"unsupported":{"ACAD_PROXY_ENTITY":3}}'))
         $proxyManifest = Join-Path $proxyRoot 'manifest.txt'
         [System.IO.File]::WriteAllText($proxyManifest, "k|C:\does-not-exist.dwg`r`n")
 
@@ -346,9 +348,17 @@ try {
 
                 # The regression this section exists for: the engine resolving its output
                 # folder from the assembly instead of from the root it was given.
-                $binStatus = Join-Path $Root 'AEC_Batch_Data_Haravester\bin\Debug\net10.0-windows\Output\_status'
-                $stray = Get-ChildItem $binStatus -Filter ($key + '.*') -ErrorAction SilentlyContinue
-                Check (@($stray).Count -eq 0) 'nothing was written beside the plug-in DLL'
+                $newestDll = Get-ChildItem -LiteralPath (Join-Path $Root 'AEC_Batch_Data_Haravester\bin') `
+                    -Filter 'AEC_Batch_Data_Haravester.dll' -Recurse -File |
+                    Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+                Check ($null -ne $newestDll) 'resolved newest plug-in DLL under bin'
+                if ($newestDll) {
+                    $binStatus = Join-Path $newestDll.DirectoryName 'Output\_status'
+                    $stray = if (Test-Path -LiteralPath $binStatus -PathType Container) {
+                        Get-ChildItem -LiteralPath $binStatus -Filter ($key + '.*') -ErrorAction SilentlyContinue
+                    } else { @() }
+                    Check (@($stray).Count -eq 0) 'nothing was written beside the plug-in DLL'
+                }
             }
         }
     }
@@ -369,5 +379,5 @@ if ($script:failures -gt 0) {
     exit 1
 }
 
-Write-Host '[OK] Every Phase 4 property held.' -ForegroundColor Green
+Write-Host '[OK] Every batch engine property held.' -ForegroundColor Green
 exit 0

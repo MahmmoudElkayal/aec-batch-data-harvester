@@ -43,6 +43,20 @@ param(
 $ErrorActionPreference = 'Stop'
 
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
+$Root = [System.IO.Path]::GetFullPath($Root)
+
+if ($TimeoutSeconds -lt 0) {
+    Write-Host "[FATAL] TimeoutSeconds must be >= 0 (got $TimeoutSeconds)."
+    exit 1
+}
+if ($ChunkSize -lt 1) {
+    Write-Host "[FATAL] ChunkSize must be >= 1 (got $ChunkSize)."
+    exit 1
+}
+if ($Parallel -lt 0) {
+    Write-Host "[FATAL] Parallel must be >= 0 (got $Parallel)."
+    exit 1
+}
 
 $outputDir = Join-Path $Root 'Output'
 $rowsDir   = Join-Path $outputDir '_rows'
@@ -51,15 +65,15 @@ $logsDir   = Join-Path $Root 'Logs'
 $summary   = Join-Path $statusDir '_batch.json'
 
 # The output contract this supervisor is willing to trust, in step with
-# HarvestSchema.Version (AEC_Batch_Data_Haravester\Core\HarvestSchema.cs).
-# tools\test-coverage.ps1 fails if the two drift apart.
-$SchemaVersion = 4
+# HarvestSchema.Version (AEC_Batch_Data_Haravester.Core\Core\HarvestSchema.cs).
+# tools\test-coverage.ps1 and CI fail if the two drift apart.
+$SchemaVersion = 5
 
 if (-not $Manifest) { $Manifest = Join-Path $outputDir 'manifest.txt' }
 if (-not $Script)   { $Script   = Join-Path $Root 'Scripts\HarvestBatch.scr' }
 
 foreach ($path in @($Manifest, $Script)) {
-    if (-not (Test-Path $path)) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         Write-Host "[FATAL] Missing: $path"
         exit 1
     }
@@ -67,19 +81,42 @@ foreach ($path in @($Manifest, $Script)) {
 if (-not $Console) {
     $Console = 'C:\Program Files\Autodesk\AutoCAD 2026\accoreconsole.exe'
 }
-if (-not (Test-Path $Console)) {
+if (-not (Test-Path -LiteralPath $Console -PathType Leaf)) {
     Write-Host "[FATAL] accoreconsole.exe not found at $Console"
     exit 1
 }
 
 foreach ($dir in @($outputDir, $rowsDir, $statusDir, $logsDir)) {
-    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
 }
+
+# Exclusive per-root run lock: two overlapping invocations against one root would delete
+# each other's markers and overwrite chunk-001.txt. An OS file handle is released by
+# Windows immediately if the supervisor itself is killed.
+$lockPath = Join-Path $outputDir '.run.lock'
+$runLock = $null
+try {
+    $runLock = [System.IO.File]::Open(
+        $lockPath,
+        [System.IO.FileMode]::OpenOrCreate,
+        [System.IO.FileAccess]::ReadWrite,
+        [System.IO.FileShare]::None)
+    $pidBytes = [System.Text.Encoding]::ASCII.GetBytes("$PID`r`n")
+    $runLock.SetLength(0)
+    $runLock.Write($pidBytes, 0, $pidBytes.Length)
+    $runLock.Flush()
+}
+catch [System.IO.IOException] {
+    Write-Host "[FATAL] Another harvest run is already active for '$Root' ($lockPath is locked)."
+    exit 1
+}
+
+try {
 
 # ------------------------------------------------------------------ concurrency
 # Parallel chunks are opt-in. Each Core Console instance is a full AutoCAD process, so
 # the useful range is small and bounded; -Parallel wins over the environment when given.
-if ($Parallel -le 0) {
+if ($Parallel -eq 0) {
     $Parallel = 1
     $configured = $env:AEC_HARVEST_PARALLEL
     if ($configured) {
@@ -102,34 +139,128 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 # A marker or per-chunk summary left by an earlier run names a drawing this run has not
 # started. The ids restart at 001, so a stale file is indistinguishable from a fresh one;
 # remove them before the first chunk rather than let a timeout read someone else's blame.
-Get-ChildItem $statusDir -Filter '_current*.txt' -File -ErrorAction SilentlyContinue |
-    Remove-Item -Force -ErrorAction SilentlyContinue
-Get-ChildItem $statusDir -Filter '_batch-*.json' -File -ErrorAction SilentlyContinue |
-    Remove-Item -Force -ErrorAction SilentlyContinue
-Remove-Item $summary -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $statusDir -PathType Container) {
+    Get-ChildItem -LiteralPath $statusDir -Filter '_current*.txt' -File -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    Get-ChildItem -LiteralPath $statusDir -Filter '_batch-*.json' -File -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+}
+if (Test-Path -LiteralPath $summary) {
+    Remove-Item -LiteralPath $summary -Force -ErrorAction SilentlyContinue
+}
+
+# ------------------------------------------------------------------ helpers
+function Move-FileForce([string] $source, [string] $destination) {
+    if ([System.IO.File]::Exists($destination)) {
+        [System.IO.File]::Replace($source, $destination, [NullString]::Value)
+    }
+    else {
+        [System.IO.File]::Move($source, $destination)
+    }
+}
+
+function Write-TextAtomic([string] $path, [string] $content) {
+    $temp = $path + '.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp'
+    try {
+        [System.IO.File]::WriteAllText($temp, $content, $utf8NoBom)
+        Move-FileForce $temp $path
+    }
+    finally {
+        if ([System.IO.File]::Exists($temp)) {
+            Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Write-TextBestEffort([string] $path, [string] $content) {
+    try {
+        Write-TextAtomic $path $content
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
+function ConvertTo-JsonString([string] $value) {
+    if ($null -eq $value) { return '' }
+    $sb = New-Object System.Text.StringBuilder($value.Length + 8)
+    foreach ($c in $value.ToCharArray()) {
+        $code = [int]$c
+        switch ($code) {
+            34 { [void]$sb.Append('\"'); break }
+            92 { [void]$sb.Append('\\'); break }
+            8  { [void]$sb.Append('\b'); break }
+            12 { [void]$sb.Append('\f'); break }
+            10 { [void]$sb.Append('\n'); break }
+            13 { [void]$sb.Append('\r'); break }
+            9  { [void]$sb.Append('\t'); break }
+            default {
+                if ($code -lt 32) {
+                    [void]$sb.Append('\u' + $code.ToString('x4', [System.Globalization.CultureInfo]::InvariantCulture))
+                } else {
+                    [void]$sb.Append($c)
+                }
+            }
+        }
+    }
+    return $sb.ToString()
+}
 
 # ------------------------------------------------------------------ manifest
+function Test-ValidHarvestKey([string] $key) {
+    if ([string]::IsNullOrWhiteSpace($key)) { return $false }
+    if ($key.Length -gt 120) { return $false }
+    if ($key -eq '.' -or $key -eq '..') { return $false }
+    if ($key.EndsWith('.') -or $key.EndsWith(' ')) { return $false }
+    if ($key -match '[\\/:*?"<>|\x00-\x1F]') { return $false }
+
+    $dot = $key.IndexOf('.')
+    $baseName = if ($dot -lt 0) { $key } else { $key.Substring(0, $dot) }
+    $reserved = @('CON','PRN','AUX','NUL','COM1','COM2','COM3','COM4','COM5','COM6','COM7','COM8','COM9',
+                  'LPT1','LPT2','LPT3','LPT4','LPT5','LPT6','LPT7','LPT8','LPT9')
+    if ($reserved -contains $baseName.ToUpperInvariant()) { return $false }
+    return $true
+}
+
 function Read-Entries([string] $path) {
     $entries = New-Object System.Collections.ArrayList
+    $seenKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $lineNumber = 0
+
     foreach ($line in [System.IO.File]::ReadAllLines($path)) {
+        $lineNumber++
+        if ($line.Length -gt 0 -and $line[0] -eq [char]0xFEFF) { $line = $line.Substring(1) }
         $text = $line.Trim()
-        if ($text.Length -eq 0 -or $text.StartsWith('#')) { continue }
+        if ($text.Length -eq 0 -or $text.StartsWith('#', [System.StringComparison]::Ordinal)) { continue }
 
         $parts = $text -split '\|', 2
-        if ($parts.Count -ne 2 -or $parts[0].Length -eq 0) {
-            throw "manifest line is not 'key|path': $line"
+        if ($parts.Count -ne 2 -or $parts[0].Trim().Length -eq 0 -or $parts[1].Trim().Length -eq 0) {
+            throw "manifest line $lineNumber is not 'key|path': $line"
         }
 
         $key = $parts[0].Trim()
+        $dwgPath = $parts[1].Trim()
 
         # The key becomes <key>.csv, <key>.ok and <key>.fail. Anything that is not a
         # single path component would write outside _status, so refuse the whole manifest
         # rather than create files nobody will look for.
-        if ($key -match '[\\/:*?"<>|]') {
+        if (-not (Test-ValidHarvestKey $key)) {
             throw "manifest key is not usable as a file name: '$key'"
         }
 
-        [void]$entries.Add([pscustomobject]@{ Key = $key; Path = $parts[1].Trim() })
+        if (-not $seenKeys.Add($key)) {
+            throw "manifest line $lineNumber repeats the key: '$key'"
+        }
+
+        $normPath = $dwgPath
+        try { $normPath = [System.IO.Path]::GetFullPath($dwgPath) } catch { }
+        if (-not $seenPaths.Add($normPath)) {
+            throw "manifest line $lineNumber repeats the drawing path: '$dwgPath'"
+        }
+
+        [void]$entries.Add([pscustomobject]@{ Key = $key; Path = $dwgPath })
     }
     return $entries
 }
@@ -151,22 +282,23 @@ if ($entries.Count -eq 0) {
 function Test-Reported([string] $key) {
     # A drawing has reported exactly when the plugin wrote .ok or .fail. A row file with
     # no verdict is not a result: the status file is the contract.
-    return (Test-Path (Join-Path $statusDir ($key + '.ok'))) -or
-           (Test-Path (Join-Path $statusDir ($key + '.fail')))
+    return (Test-Path -LiteralPath (Join-Path $statusDir ($key + '.ok')) -PathType Leaf) -or
+           (Test-Path -LiteralPath (Join-Path $statusDir ($key + '.fail')) -PathType Leaf)
 }
 
 function Read-Verdict([string] $key, [string] $extension) {
     $path = Join-Path $statusDir ($key + $extension)
-    if (-not (Test-Path $path)) { return $null }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
     try { return ([System.IO.File]::ReadAllText($path) | ConvertFrom-Json) } catch { return $null }
 }
 
 function Test-Complete([string] $key) {
     # Both files are part of one drawing's output: entity rows, attribute rows, and the
-    # verdict. A resume must not treat a drawing from before Phase 5, or a kill between
-    # the two publishes, as finished.
-    if (-not (Test-Path (Join-Path $rowsDir ($key + '.csv')))) { return $false }
-    if (-not (Test-Path (Join-Path $rowsDir ($key + '.attributes.csv')))) { return $false }
+    # verdict. A resume must not treat a drawing from before Phase 5, a kill between
+    # the two publishes, or a drawing with a coexisting .fail as finished.
+    if (Test-Path -LiteralPath (Join-Path $statusDir ($key + '.fail')) -PathType Leaf) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $rowsDir ($key + '.csv')) -PathType Leaf)) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $rowsDir ($key + '.attributes.csv')) -PathType Leaf)) { return $false }
 
     # The verdict must also come from this schema. An .ok written by an older engine
     # describes a different CSV, and merging it would put two extraction rules in one
@@ -179,27 +311,30 @@ function Write-Fail([string] $key, [string] $drawing, [string] $message, [string
     # Same shape as the plugin's status file, because the supervisor and any later reader
     # must not care which side wrote it.
     $payload = '{"ok":false,"schema":' + $SchemaVersion +
-               ',"tool":"supervisor","drawing":"' + ($drawing -replace '\\', '\\\\' -replace '"', '\"') +
+               ',"tool":"supervisor","drawing":"' + (ConvertTo-JsonString $drawing) +
                '","rows":0,"attrs":0,"skipped":0,"unsupported":{},"unsupportedTotal":0,"ms":0,"message":"' +
-               ($message -replace '\\', '\\\\' -replace '"', '\"') + '"}'
+               (ConvertTo-JsonString $message) + '"}'
 
-    [System.IO.File]::WriteAllText((Join-Path $statusDir ($key + '.fail')), $payload, $utf8NoBom)
-
-    if ($detail) {
-        [System.IO.File]::WriteAllText((Join-Path $statusDir ($key + '.error.txt')), $detail, $utf8NoBom)
+    # A .fail must never sit beside a stale .ok or .rows, whatever left it there.
+    foreach ($staleExt in @('.ok', '.rows')) {
+        $stale = Join-Path $statusDir ($key + $staleExt)
+        if (Test-Path -LiteralPath $stale) {
+            Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue
+        }
     }
 
-    # A .fail must never sit beside a .ok, whatever left it there.
-    $ok = Join-Path $statusDir ($key + '.ok')
-    if (Test-Path $ok) { Remove-Item $ok -Force }
+    $null = Write-TextBestEffort (Join-Path $statusDir ($key + '.fail')) $payload
+    if ($detail) {
+        $null = Write-TextBestEffort (Join-Path $statusDir ($key + '.error.txt')) $detail
+    }
 
     Write-Host "  FAIL  - $message"
 }
 
 function Get-EngineStats([string] $summaryPath) {
-    if (-not (Test-Path $summaryPath)) { return [pscustomobject]@{ Drawings = 0; EngineMs = 0 } }
+    if (-not (Test-Path -LiteralPath $summaryPath -PathType Leaf)) { return [pscustomobject]@{ Drawings = 0; EngineMs = 0 } }
     try {
-        $data = Get-Content $summaryPath -Raw | ConvertFrom-Json
+        $data = Get-Content -LiteralPath $summaryPath -Raw | ConvertFrom-Json
     }
     catch {
         return [pscustomobject]@{ Drawings = 0; EngineMs = 0 }
@@ -263,17 +398,28 @@ function Start-ChunkProcess([string] $id, [int] $number, [object[]] $chunk,
 function Save-ChunkLog($slot) {
     # Wait for both pipes to hit EOF, then close the files. A failure here is cosmetic:
     # the status files, not the log, decide the run.
-    foreach ($task in @($slot.StdOut, $slot.StdErr)) {
-        try { $task.Wait(10000) | Out-Null } catch { }
+    $tasks = [System.Threading.Tasks.Task[]]@($slot.StdOut, $slot.StdErr)
+    $drained = $false
+    try { $drained = [System.Threading.Tasks.Task]::WaitAll($tasks, 15000) } catch { }
+
+    if ($drained) {
+        foreach ($stream in @($slot.LogStream, $slot.ErrorStream)) {
+            try { $stream.Dispose() } catch { }
+        }
     }
-    foreach ($stream in @($slot.LogStream, $slot.ErrorStream)) {
-        try { $stream.Dispose() } catch { }
+    else {
+        foreach ($stream in @($slot.LogStream, $slot.ErrorStream)) {
+            try { $stream.Flush() } catch { }
+            try { $stream.Dispose() } catch { }
+        }
     }
-    if ((Test-Path $slot.Log) -and (Get-Item $slot.Log).Length -eq 0) {
-        Remove-Item $slot.Log -Force -ErrorAction SilentlyContinue
+
+    if ((Test-Path -LiteralPath $slot.Log -PathType Leaf) -and (Get-Item -LiteralPath $slot.Log).Length -eq 0) {
+        Remove-Item -LiteralPath $slot.Log -Force -ErrorAction SilentlyContinue
     }
-    if ((Test-Path ($slot.Log + '.err')) -and (Get-Item ($slot.Log + '.err')).Length -eq 0) {
-        Remove-Item ($slot.Log + '.err') -Force -ErrorAction SilentlyContinue
+    $errLog = $slot.Log + '.err'
+    if ((Test-Path -LiteralPath $errLog -PathType Leaf) -and (Get-Item -LiteralPath $errLog).Length -eq 0) {
+        Remove-Item -LiteralPath $errLog -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -343,9 +489,9 @@ function Complete-Chunk($slot) {
             # a key that is not in this chunk, and reading it would be worse than no marker.
             $markerPath = Join-Path $statusDir ('_current-' + $id + '.txt')
             $inFlight = $null
-            if (Test-Path $markerPath) {
+            if (Test-Path -LiteralPath $markerPath -PathType Leaf) {
                 $inFlight = ([System.IO.File]::ReadAllText($markerPath)).Trim()
-                Remove-Item $markerPath -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
             }
 
             $culprit = $null
@@ -371,12 +517,32 @@ function Complete-Chunk($slot) {
                 Write-Host '  (the process died after finishing every drawing in the chunk)'
             }
 
+            # Re-queue any other unreported survivors in the killed chunk (up to 2 retries)
+            # so one hung drawing does not leave siblings behind with no verdict at all.
+            foreach ($entry in $chunk) {
+                if ($entry.Key -eq $culprit) { continue }
+                if (Test-Reported $entry.Key) { continue }
+
+                $count = 0
+                if ($script:retries.ContainsKey($entry.Key)) { $count = [int]$script:retries[$entry.Key] }
+                if ($count -lt 2) {
+                    $script:retries[$entry.Key] = $count + 1
+                    $script:attempted.Remove($entry.Key)
+                }
+                else {
+                    Write-Fail $entry.Key ([System.IO.Path]::GetFileName($entry.Path)) `
+                        'aborted after sibling timeout (retry limit reached)' `
+                        ("This chunk was killed after a sibling drawing timed out, and re-queuing " +
+                         "the drawing twice did not reach completion.")
+                }
+            }
+
             # Partial files from the killed process are not data - but only this chunk's.
             # Another chunk may be publishing its own files right now.
             foreach ($entry in $chunk) {
-                Remove-Item (Join-Path $rowsDir ($entry.Key + '.csv.tmp')) `
+                Remove-Item -LiteralPath (Join-Path $rowsDir ($entry.Key + '.csv.tmp')) `
                     -Force -ErrorAction SilentlyContinue
-                Remove-Item (Join-Path $rowsDir ($entry.Key + '.attributes.csv.tmp')) `
+                Remove-Item -LiteralPath (Join-Path $rowsDir ($entry.Key + '.attributes.csv.tmp')) `
                     -Force -ErrorAction SilentlyContinue
             }
         }
@@ -400,17 +566,17 @@ function Complete-Chunk($slot) {
 
         # Per-drawing lines, so the console still reads like the old one-per-process run.
         foreach ($entry in $chunk) {
-            if (Test-Path (Join-Path $statusDir ($entry.Key + '.ok'))) {
+            if (Test-Path -LiteralPath (Join-Path $statusDir ($entry.Key + '.ok')) -PathType Leaf) {
                 $rows = ''
                 $rowsFile = Join-Path $statusDir ($entry.Key + '.rows')
-                if (Test-Path $rowsFile) { $rows = ([System.IO.File]::ReadAllText($rowsFile)).Trim() }
+                if (Test-Path -LiteralPath $rowsFile -PathType Leaf) { $rows = ([System.IO.File]::ReadAllText($rowsFile)).Trim() }
                 if ($rows) {
                     Write-Host ("  OK    - {0} rows  {1}" -f $rows, $entry.Key)
                 } else {
                     Write-Host ("  OK    - {0}" -f $entry.Key)
                 }
             }
-            elseif (Test-Path (Join-Path $statusDir ($entry.Key + '.fail'))) {
+            elseif (Test-Path -LiteralPath (Join-Path $statusDir ($entry.Key + '.fail')) -PathType Leaf) {
                 # Write-Fail already printed the reason; the key is in it.
             }
         }
@@ -419,7 +585,9 @@ function Complete-Chunk($slot) {
     }
     finally {
         try { $slot.Process.Dispose() } catch { }
-        Remove-Item $slot.ChunkFile -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $slot.ChunkFile) {
+            Remove-Item -LiteralPath $slot.ChunkFile -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -427,7 +595,8 @@ function Complete-Chunk($slot) {
 # Slot-based rather than a straight loop: Fill starts as many chunks as -Parallel allows,
 # then the loop waits for any one of them to exit or time out and handles it. With
 # -Parallel 1 this is the old sequential behaviour, one chunk at a time.
-$attempted = @{}
+$script:attempted = @{}
+$script:retries = @{}
 $script:totalEngineMs = 0
 $script:totalDrawingsMeasured = 0
 $chunkNumber = 0
@@ -437,19 +606,19 @@ try {
     while ($true) {
         while ($running.Count -lt $Parallel) {
             $pending = @($entries | Where-Object {
-                (-not $attempted.ContainsKey($_.Key)) -and (-not (Test-Complete $_.Key))
+                (-not $script:attempted.ContainsKey($_.Key)) -and (-not (Test-Complete $_.Key))
             })
 
             if ($pending.Count -eq 0) { break }
 
             $chunk = @($pending | Select-Object -First $ChunkSize)
-            foreach ($entry in $chunk) { $attempted[$entry.Key] = $true }
+            foreach ($entry in $chunk) { $script:attempted[$entry.Key] = $true }
 
             $chunkNumber++
             $id = '{0:D3}' -f $chunkNumber
             $chunkFile = Join-Path $outputDir ('chunk-{0}.txt' -f $id)
             $lines = @($chunk | ForEach-Object { $_.Key + '|' + $_.Path })
-            [System.IO.File]::WriteAllText($chunkFile, (($lines -join "`r`n") + "`r`n"), $utf8NoBom)
+            Write-TextAtomic $chunkFile (($lines -join "`r`n") + "`r`n")
 
             Write-Host ("[chunk {0}] {1} drawing(s)" -f $chunkNumber, $chunk.Count)
 
@@ -503,13 +672,15 @@ finally {
         }
         Save-ChunkLog $slot
         $slot.Process.Dispose()
-        Remove-Item $slot.ChunkFile -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $slot.ChunkFile) {
+            Remove-Item -LiteralPath $slot.ChunkFile -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
 # ------------------------------------------------------------------ verdict
 $okCount = @($entries | Where-Object { Test-Complete $_.Key }).Count
-$failCount = @($entries | Where-Object { Test-Path (Join-Path $statusDir ($_.Key + '.fail')) }).Count
+$failCount = @($entries | Where-Object { Test-Path -LiteralPath (Join-Path $statusDir ($_.Key + '.fail')) -PathType Leaf }).Count
 $unreported = $entries.Count - $okCount - $failCount
 
 # The engine writes one summary per chunk (_batch-<id>.json), because concurrent chunks
@@ -519,18 +690,13 @@ $combinedPerDrawing = 0.0
 if ($totalDrawingsMeasured -gt 0) {
     $combinedPerDrawing = [double]$totalEngineMs / $totalDrawingsMeasured
 }
-try {
-    $combined = [string]::Format(
-        [System.Globalization.CultureInfo]::InvariantCulture,
-        '{{"drawings":{0},"ok":{1},"failed":{2},"engineMs":{3},"perDrawingMs":{4:0.0},' +
-        '"parallel":{5},"chunks":{6}}}',
-        $entries.Count, $okCount, $failCount, $totalEngineMs, $combinedPerDrawing,
-        $Parallel, $chunkNumber)
-    [System.IO.File]::WriteAllText($summary, $combined, $utf8NoBom)
-}
-catch {
-    # A missing summary is not a failed harvest; the verdict files still decide the run.
-}
+$combined = [string]::Format(
+    [System.Globalization.CultureInfo]::InvariantCulture,
+    '{{"drawings":{0},"ok":{1},"failed":{2},"engineMs":{3},"perDrawingMs":{4:0.0},' +
+    '"parallel":{5},"chunks":{6}}}',
+    $entries.Count, $okCount, $failCount, $totalEngineMs, $combinedPerDrawing,
+    $Parallel, $chunkNumber)
+$null = Write-TextBestEffort $summary $combined
 
 # ------------------------------------------------------- unsupported census
 # Sums the classes the engine could not read across every completed drawing. A corpus
@@ -582,3 +748,12 @@ if ($failCount -gt 0) {
     exit 2
 }
 exit 0
+}
+finally {
+    if ($null -ne $runLock) {
+        try { $runLock.Dispose() } catch { }
+        try {
+            if ([System.IO.File]::Exists($lockPath)) { [System.IO.File]::Delete($lockPath) }
+        } catch { }
+    }
+}

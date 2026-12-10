@@ -24,24 +24,135 @@
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\merge-rows.ps1 -Root .
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\merge-rows.ps1 -SelfTest
 #
 # Exit codes: 0 = merged (or nothing to merge), 1 = failed.
 
 [CmdletBinding()]
 param(
-    [string] $Root
+    [string] $Root,
+    [string] $Manifest,
+    [int] $SchemaVersion = 5,
+    [switch] $SelfTest
 )
 
 $ErrorActionPreference = 'Stop'
 
+function Move-FileForce([string] $source, [string] $destination) {
+    if ([System.IO.File]::Exists($destination)) {
+        [System.IO.File]::Replace($source, $destination, [NullString]::Value)
+    }
+    else {
+        [System.IO.File]::Move($source, $destination)
+    }
+}
+
+# ------------------------------------------------------------------ self-test
+if ($SelfTest) {
+    $failures = 0
+
+    function Assert([bool] $condition, [string] $what) {
+        if ($condition) {
+            Write-Host "  ok    $what"
+        } else {
+            Write-Host "  FAIL  $what" -ForegroundColor Red
+            $script:failures++
+        }
+    }
+
+    $scratch = Join-Path $env:TEMP ('aec-merge-test-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $selfScript = $PSCommandPath
+
+    try {
+        $outDir = Join-Path $scratch 'Output'
+        $rDir = Join-Path $outDir '_rows'
+        $sDir = Join-Path $outDir '_status'
+        [void][System.IO.Directory]::CreateDirectory($rDir)
+        [void][System.IO.Directory]::CreateDirectory($sDir)
+
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $mFile = Join-Path $outDir 'manifest.txt'
+        [System.IO.File]::WriteAllText($mFile,
+            "B-11111111|C:\In\B.dwg`r`nPlan[1]-22222222|C:\In\Plan[1].dwg`r`n", $utf8NoBom)
+
+        # Valid completed pair for B and Plan[1]
+        [System.IO.File]::WriteAllText((Join-Path $rDir 'B-11111111.csv'), "Drawing,Val`r`nB.dwg,2`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $rDir 'B-11111111.attributes.csv'), "Drawing,Tag`r`nB.dwg,T2`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $sDir 'B-11111111.ok'), ('{"ok":true,"schema":' + $SchemaVersion + '}'), $utf8NoBom)
+
+        [System.IO.File]::WriteAllText((Join-Path $rDir 'Plan[1]-22222222.csv'), "Drawing,Val`r`nPlan[1].dwg,1`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $rDir 'Plan[1]-22222222.attributes.csv'), "Drawing,Tag`r`nPlan[1].dwg,T1`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $sDir 'Plan[1]-22222222.ok'), ('{"ok":true,"schema":' + $SchemaVersion + '}'), $utf8NoBom)
+
+        # 1. Temp file (must never merge)
+        [System.IO.File]::WriteAllText((Join-Path $rDir 'Tmp-33333333.csv.tmp'), "Drawing,Val`r`nTmp.dwg,9`r`n", $utf8NoBom)
+        # 2. Row file without .ok (must never merge)
+        [System.IO.File]::WriteAllText((Join-Path $rDir 'NoOk-44444444.csv'), "Drawing,Val`r`nNoOk.dwg,9`r`n", $utf8NoBom)
+        # 3. Wrong schema .ok (must never merge)
+        [System.IO.File]::WriteAllText((Join-Path $rDir 'OldSchema-55555555.csv'), "Drawing,Val`r`nOld.dwg,9`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $sDir 'OldSchema-55555555.ok'), '{"ok":true,"schema":4}', $utf8NoBom)
+        # 4. Coexisting .ok and .fail (must never merge)
+        [System.IO.File]::WriteAllText((Join-Path $rDir 'Both-66666666.csv'), "Drawing,Val`r`nBoth.dwg,9`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $sDir 'Both-66666666.ok'), ('{"ok":true,"schema":' + $SchemaVersion + '}'), $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $sDir 'Both-66666666.fail'), '{"ok":false}', $utf8NoBom)
+        # 5. Stale .ok absent from manifest (must be excluded)
+        [System.IO.File]::WriteAllText((Join-Path $rDir 'Deleted-77777777.csv'), "Drawing,Val`r`nDeleted.dwg,9`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $sDir 'Deleted-77777777.ok'), ('{"ok":true,"schema":' + $SchemaVersion + '}'), $utf8NoBom)
+
+        $out1 = & powershell -NoProfile -ExecutionPolicy Bypass -File $selfScript -Root $scratch -Manifest $mFile -SchemaVersion $SchemaVersion 2>&1 | Out-String
+        Assert ($LASTEXITCODE -eq 0) "clean merge exits 0 (was $LASTEXITCODE)"
+
+        $bomFile = Join-Path $outDir 'Extracted_BOM.csv'
+        $mergedLines = @([System.IO.File]::ReadAllLines($bomFile))
+        Assert ($mergedLines.Count -eq 3) "only 2 manifest-listed valid files merged (lines=$($mergedLines.Count))"
+        Assert ($mergedLines[1] -eq 'B.dwg,2' -and $mergedLines[2] -eq 'Plan[1].dwg,1') `
+            'ordinal sort order and bracket key Plan[1] merged'
+
+        $hash1 = (Get-FileHash -LiteralPath $bomFile -Algorithm SHA256).Hash
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $selfScript -Root $scratch -Manifest $mFile -SchemaVersion $SchemaVersion | Out-Null
+        Assert ($LASTEXITCODE -eq 0) "second merge exits 0 (was $LASTEXITCODE)"
+        $hash2 = (Get-FileHash -LiteralPath $bomFile -Algorithm SHA256).Hash
+        Assert ($hash1 -eq $hash2) 'running merge twice produces identical SHA-256 bytes'
+
+        # Header mismatch must fail AND keep prior target untouched (atomic!)
+        [System.IO.File]::WriteAllText($mFile,
+            "B-11111111|C:\In\B.dwg`r`nMismatch-88888888|C:\In\M.dwg`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $rDir 'Mismatch-88888888.csv'), "Different,Header`r`nM.dwg,9`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $sDir 'Mismatch-88888888.ok'), ('{"ok":true,"schema":' + $SchemaVersion + '}'), $utf8NoBom)
+
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $selfScript -Root $scratch -Manifest $mFile -SchemaVersion $SchemaVersion 2>&1 | Out-Null
+        $badCode = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+
+        Assert ($badCode -eq 1) "header mismatch exits 1 (was $badCode)"
+        $hashAfterFail = (Get-FileHash -LiteralPath $bomFile -Algorithm SHA256).Hash
+        Assert ($hashAfterFail -eq $hash1) 'failed merge leaves prior Extracted_BOM.csv untouched'
+    }
+    finally {
+        Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    Write-Host ''
+    if ($failures -gt 0) { Write-Host "[FAIL] $failures merge rule(s) broken"; exit 1 }
+    Write-Host '[OK] merge rules hold'
+    exit 0
+}
+
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
+$Root = [System.IO.Path]::GetFullPath($Root)
 
 $rowsDir = Join-Path $Root 'Output\_rows'
 $statusDir = Join-Path $Root 'Output\_status'
 $entityTarget = Join-Path $Root 'Output\Extracted_BOM.csv'
 $attributeTarget = Join-Path $Root 'Output\Extracted_Attributes.csv'
+if (-not $Manifest) {
+    $defaultManifest = Join-Path $Root 'Output\manifest.txt'
+    if (Test-Path -LiteralPath $defaultManifest -PathType Leaf) { $Manifest = $defaultManifest }
+}
 
-if (-not (Test-Path $rowsDir)) {
+if (-not (Test-Path -LiteralPath $rowsDir -PathType Container)) {
     Write-Host "[WARN] No _rows folder at $rowsDir - nothing to merge."
     exit 0
 }
@@ -50,8 +161,26 @@ if (-not (Test-Path $rowsDir)) {
 # BOM-less UTF-8 as the local ANSI code page, but parsers do not want a BOM in the
 # first field. The merge must agree with the plugin, or the first header field of the
 # merged file would differ from the one in every per-drawing file.
-$emitBom = ($env:AEC_HARVEST_UTF8_BOM -eq '1')
+$emitBom = ("$env:AEC_HARVEST_UTF8_BOM".Trim() -eq '1')
 $utf8 = New-Object System.Text.UTF8Encoding($emitBom)
+
+$allowedKeys = $null
+if ($Manifest) {
+    if (-not (Test-Path -LiteralPath $Manifest -PathType Leaf)) {
+        Write-Host "[FAIL] Manifest not found: $Manifest"
+        exit 1
+    }
+
+    $allowedKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in [System.IO.File]::ReadAllLines($Manifest)) {
+        $text = $line.Trim()
+        if ($text.Length -eq 0 -or $text.StartsWith('#', [System.StringComparison]::Ordinal)) { continue }
+        $parts = $text -split '\|', 2
+        if ($parts.Count -eq 2 -and $parts[0].Trim().Length -gt 0) {
+            [void]$allowedKeys.Add($parts[0].Trim())
+        }
+    }
+}
 
 # ---------------------------------------------------------------- file families
 function Get-Key([System.IO.FileInfo] $file) {
@@ -65,22 +194,47 @@ function Get-Key([System.IO.FileInfo] $file) {
 }
 
 function Get-Reported([System.IO.FileInfo] $file) {
-    return Test-Path (Join-Path $statusDir ((Get-Key $file) + '.ok'))
+    $key = Get-Key $file
+    if ($null -ne $allowedKeys -and (-not $allowedKeys.Contains($key))) {
+        return $false
+    }
+
+    $failPath = Join-Path $statusDir ($key + '.fail')
+    if (Test-Path -LiteralPath $failPath) {
+        return $false
+    }
+
+    $okPath = Join-Path $statusDir ($key + '.ok')
+    if (-not (Test-Path -LiteralPath $okPath -PathType Leaf)) {
+        return $false
+    }
+
+    try {
+        $verdict = [System.IO.File]::ReadAllText($okPath) | ConvertFrom-Json
+        return ($null -ne $verdict) -and ([int]$verdict.schema -eq $SchemaVersion)
+    }
+    catch {
+        return $false
+    }
 }
 
-$allCsv = @(Get-ChildItem $rowsDir -Filter *.csv -File | Sort-Object Name)
+$allCsv = @(Get-ChildItem -LiteralPath $rowsDir -Filter '*.csv' -File)
+[System.Array]::Sort($allCsv, [System.Comparison[System.IO.FileInfo]]{
+    param($x, $y)
+    [System.StringComparer]::OrdinalIgnoreCase.Compare($x.Name, $y.Name)
+})
 
 $entityFiles = @($allCsv |
-    Where-Object { $_.Name -notlike '*.attributes.csv' } |
+    Where-Object { -not $_.Name.EndsWith('.attributes.csv', [System.StringComparison]::OrdinalIgnoreCase) } |
     Where-Object { Get-Reported $_ })
 
 $attributeFiles = @($allCsv |
-    Where-Object { $_.Name -like '*.attributes.csv' } |
+    Where-Object { $_.Name.EndsWith('.attributes.csv', [System.StringComparison]::OrdinalIgnoreCase) } |
     Where-Object { Get-Reported $_ })
 
 $skipped = $allCsv.Count - $entityFiles.Count - $attributeFiles.Count
 if ($skipped -gt 0) {
-    Write-Host ("[WARN] {0} row file(s) have no .ok and were not merged." -f $skipped)
+    Write-Host ("[WARN] {0} row file(s) excluded (no matching schema-{1} .ok, failed, or absent from manifest)." -f $skipped, $SchemaVersion)
 }
 
 if ($entityFiles.Count -eq 0) {
@@ -90,39 +244,51 @@ if ($entityFiles.Count -eq 0) {
 
 # ---------------------------------------------------------------- merge one family
 function Merge-Family([System.IO.FileInfo[]] $files, [string] $target, [string] $label) {
-    $writer = New-Object System.IO.StreamWriter($target, $false, $utf8)
+    $tempTarget = $target + '.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp'
+    $writer = New-Object System.IO.StreamWriter($tempTarget, $false, $utf8, 65536)
     $rows = 0
     $header = $null
     $mismatched = 0
 
     try {
-        foreach ($file in $files) {
-            $lines = [System.IO.File]::ReadAllLines($file.FullName)
-            if ($lines.Count -eq 0) { continue }
+        try {
+            foreach ($file in $files) {
+                $lines = [System.IO.File]::ReadAllLines($file.FullName)
+                if ($lines.Count -eq 0) { continue }
 
-            if ($null -eq $header) {
-                $header = $lines[0]
-                $writer.WriteLine($header)
-            }
-            elseif ($lines[0] -ne $header) {
-                # Two files with different headers would merge into nonsense. Say so loudly.
-                Write-Host ("[FAIL] {0} header differs in {1}" -f $label, $file.Name)
-                $mismatched++
-                continue
-            }
+                if ($null -eq $header) {
+                    $header = $lines[0]
+                    $writer.WriteLine($header)
+                }
+                elseif ($lines[0] -ne $header) {
+                    # Two files with different headers would merge into nonsense. Say so loudly.
+                    Write-Host ("[FAIL] {0} header differs in {1}" -f $label, $file.Name)
+                    $mismatched++
+                    continue
+                }
 
-            for ($i = 1; $i -lt $lines.Count; $i++) {
-                if ($lines[$i].Length -eq 0) { continue }
-                $writer.WriteLine($lines[$i])
-                $rows++
+                for ($i = 1; $i -lt $lines.Count; $i++) {
+                    if ($lines[$i].Length -eq 0) { continue }
+                    $writer.WriteLine($lines[$i])
+                    $rows++
+                }
             }
+        }
+        finally {
+            $writer.Dispose()
+        }
+
+        if ($mismatched -eq 0) {
+            Move-FileForce $tempTarget $target
+            Write-Host ("{0,-9}: {1} file(s), {2} row(s) -> {3}" -f $label, $files.Count, $rows, $target)
         }
     }
     finally {
-        $writer.Dispose()
+        if ([System.IO.File]::Exists($tempTarget)) {
+            Remove-Item -LiteralPath $tempTarget -Force -ErrorAction SilentlyContinue
+        }
     }
 
-    Write-Host ("{0,-9}: {1} file(s), {2} row(s) -> {3}" -f $label, $files.Count, $rows, $target)
     return $mismatched
 }
 
@@ -130,7 +296,10 @@ $mismatched = Merge-Family $entityFiles $entityTarget 'Merged'
 
 if ($attributeFiles.Count -eq 0) {
     # A drawing with no attributes still writes a header-only file, so this only happens
-    # for output produced before Phase 5. Do not leave the old merged file looking current.
+    # for stale files. Do not leave the old merged file looking current.
+    if (Test-Path -LiteralPath $attributeTarget) {
+        Remove-Item -LiteralPath $attributeTarget -Force -ErrorAction SilentlyContinue
+    }
     Write-Host '[WARN] No attribute files to merge.'
 }
 else {

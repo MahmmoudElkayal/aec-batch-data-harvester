@@ -5,6 +5,21 @@ using System.Text;
 namespace AEC_Batch_Data_Haravester.Core
 {
     /// <summary>
+    /// The environment-resolved settings that are the same for every drawing in a chunk:
+    /// where output goes, and which opt-in switches are on.
+    ///
+    /// Resolved once per chunk process rather than once per drawing. The old code read the
+    /// environment for every drawing, so a value that changed mid-run could produce rows
+    /// under one rule and a status file under another - and every drawing paid for the
+    /// lookups.
+    /// </summary>
+    public sealed record HarvestProcessSettings(
+        string OutputFolder,
+        bool ExcelSafe,
+        bool Utf8Bom,
+        bool IncludeNestedBlocks);
+
+    /// <summary>
     /// Everything one harvest run needs, resolved from the environment exactly once.
     ///
     /// The old code resolved the output folder twice - once when appending rows, once when
@@ -78,7 +93,8 @@ namespace AEC_Batch_Data_Haravester.Core
         /// <summary>
         /// <c>-&lt;id&gt;</c> when the supervisor set a chunk id, otherwise empty. Only
         /// characters that are safe in a file name survive, because the id is spliced into
-        /// three of them.
+        /// three of them. The safe part is capped so a pathological id cannot push a file
+        /// name past the platform limit.
         /// </summary>
         public static string ChunkIdSuffix
         {
@@ -93,6 +109,11 @@ namespace AEC_Batch_Data_Haravester.Core
                 var safe = new StringBuilder();
                 foreach (char c in id!.Trim())
                 {
+                    if (safe.Length == 32)
+                    {
+                        break;
+                    }
+
                     if (char.IsLetterOrDigit(c) || c == '-' || c == '_')
                     {
                         safe.Append(c);
@@ -154,7 +175,7 @@ namespace AEC_Batch_Data_Haravester.Core
                     + "and the plugin will not invent one from the drawing name.");
             }
 
-            return FromKey(key!);
+            return FromKey(key!, ResolveProcessSettings());
         }
 
         /// <summary>
@@ -163,15 +184,40 @@ namespace AEC_Batch_Data_Haravester.Core
         /// </summary>
         public static HarvestOptions FromKey(string key)
         {
-            if (string.IsNullOrWhiteSpace(key))
+            return FromKey(key, ResolveProcessSettings());
+        }
+
+        /// <summary>
+        /// One drawing, with the chunk-wide settings already resolved. The key is trimmed
+        /// and validated by <see cref="HarvestKey"/>; an unusable key throws rather than
+        /// producing a status file under a name the supervisor will never look for.
+        /// </summary>
+        public static HarvestOptions FromKey(string key, HarvestProcessSettings settings)
+        {
+            ArgumentNullException.ThrowIfNull(settings);
+
+            if (!HarvestKey.TryValidate(key, out string normalizedKey, out string? error))
             {
                 throw new InvalidOperationException(
-                    "the batch manifest supplied a blank key; the plugin will not invent one.");
+                    "unusable harvest key '" + key + "': " + error);
             }
 
             return new HarvestOptions(
+                settings.OutputFolder,
+                normalizedKey,
+                settings.ExcelSafe,
+                settings.Utf8Bom,
+                settings.IncludeNestedBlocks);
+        }
+
+        /// <summary>
+        /// Reads the chunk-wide switches once. <see cref="BatchRunner"/> calls this per
+        /// chunk process, so every drawing in a chunk is formatted and placed identically.
+        /// </summary>
+        public static HarvestProcessSettings ResolveProcessSettings()
+        {
+            return new HarvestProcessSettings(
                 ResolveOutputFolder(),
-                key,
                 IsEnabled(ExcelSafeVariable),
                 IsEnabled(Utf8BomVariable),
                 IsEnabled(NestedBlocksVariable));
@@ -190,26 +236,30 @@ namespace AEC_Batch_Data_Haravester.Core
         /// <summary>
         /// AEC_HARVEST_OUTPUT wins; then AEC_HARVEST_ROOT\Output;
         /// otherwise an Output folder beside the loaded assembly.
+        ///
+        /// The result is trimmed and made absolute here, once, so a relative value cannot
+        /// mean two different folders depending on the process's current directory at the
+        /// moment each caller reads it.
         /// </summary>
         public static string ResolveOutputFolder()
         {
-            string? fromEnvironment = Environment.GetEnvironmentVariable(OutputFolderVariable);
+            string? fromEnvironment = Environment.GetEnvironmentVariable(OutputFolderVariable)?.Trim();
             if (!string.IsNullOrWhiteSpace(fromEnvironment))
             {
-                return fromEnvironment;
+                return Path.GetFullPath(fromEnvironment);
             }
 
-            string? root = Environment.GetEnvironmentVariable(RootFolderVariable);
+            string? root = Environment.GetEnvironmentVariable(RootFolderVariable)?.Trim();
             if (!string.IsNullOrWhiteSpace(root))
             {
-                return Path.Combine(root, "Output");
+                return Path.GetFullPath(Path.Combine(root, "Output"));
             }
 
             string assemblyDirectory =
                 Path.GetDirectoryName(typeof(HarvestOptions).Assembly.Location)
                 ?? Directory.GetCurrentDirectory();
 
-            return Path.Combine(assemblyDirectory, "Output");
+            return Path.GetFullPath(Path.Combine(assemblyDirectory, "Output"));
         }
     }
 }

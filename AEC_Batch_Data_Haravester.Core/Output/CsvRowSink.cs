@@ -23,6 +23,10 @@ namespace AEC_Batch_Data_Haravester.Output
     /// </summary>
     public sealed class CsvRowSink : IRowSink
     {
+        // Large enough that a normal drawing's few hundred rows are one write. The default
+        // 1 KiB buffer meant thousands of small writes per file.
+        private const int BufferSize = 65536;
+
         private readonly CsvFormatter _formatter;
         private readonly AttributeCsvFormatter _attributeFormatter;
         private readonly Encoding _encoding;
@@ -51,13 +55,32 @@ namespace AEC_Batch_Data_Haravester.Output
             _tempPath = Path + ".tmp";
             _attributeTempPath = AttributePath + ".tmp";
 
-            _writer = Open(_tempPath);
-            _attributeWriter = Open(_attributeTempPath);
+            // Opening can fail (permissions, a full disk) and writing the header can fail
+            // (a disconnected drive). Either way a half-created pair must not survive: the
+            // constructor is the last place that can know both temp names.
+            StreamWriter? writer = null;
+            StreamWriter? attributeWriter = null;
+            try
+            {
+                writer = Open(_tempPath);
+                attributeWriter = Open(_attributeTempPath);
 
-            // Every per-drawing file is standalone; the merge drops the header from all but
-            // the first, so a single _rows file is still a valid CSV on its own.
-            _writer.WriteLine(_formatter.Header);
-            _attributeWriter.WriteLine(_attributeFormatter.Header);
+                // Every per-drawing file is standalone; the merge drops the header from all
+                // but the first, so a single _rows file is still a valid CSV on its own.
+                writer.WriteLine(_formatter.Header);
+                attributeWriter.WriteLine(_attributeFormatter.Header);
+            }
+            catch
+            {
+                TryDispose(writer);
+                TryDispose(attributeWriter);
+                TryDeleteFile(_tempPath);
+                TryDeleteFile(_attributeTempPath);
+                throw;
+            }
+
+            _writer = writer;
+            _attributeWriter = attributeWriter;
         }
 
         /// <summary>The published entity path. It does not exist until <see cref="Complete"/>.</summary>
@@ -84,13 +107,32 @@ namespace AEC_Batch_Data_Haravester.Output
 
         public void Complete()
         {
+            // Idempotent: a caller that completes twice (a supervisor retry, a finally
+            // block) must not fail on temp files that no longer exist.
+            if (_completed)
+            {
+                return;
+            }
+
             _writer.Dispose();
             _attributeWriter.Dispose();
 
             // Overwrite is deliberate: a re-run of a drawing must replace its previous
             // result, not fail because one is already there.
             File.Move(_tempPath, Path, overwrite: true);
-            File.Move(_attributeTempPath, AttributePath, overwrite: true);
+
+            try
+            {
+                File.Move(_attributeTempPath, AttributePath, overwrite: true);
+            }
+            catch
+            {
+                // Never publish half a pair. The entity file alone would look like a
+                // complete drawing to a merge that checks existence rather than the .ok.
+                TryDeleteFile(Path);
+                throw;
+            }
+
             _completed = true;
         }
 
@@ -104,30 +146,39 @@ namespace AEC_Batch_Data_Haravester.Output
             // Not completed: the drawing failed, so delete the partial files instead of
             // leaving something a later merge could pick up. A hard kill skips this, which
             // is why the merge only reads published .csv files and only trusts .ok.
-            TryDelete(_writer, _tempPath);
-            TryDelete(_attributeWriter, _attributeTempPath);
+            TryDispose(_writer);
+            TryDispose(_attributeWriter);
+            TryDeleteFile(_tempPath);
+            TryDeleteFile(_attributeTempPath);
         }
 
         private StreamWriter Open(string path)
         {
-            return new StreamWriter(path, append: false, encoding: _encoding);
+            return new StreamWriter(
+                path, append: false, encoding: _encoding, bufferSize: BufferSize);
         }
 
-        private static void TryDelete(StreamWriter writer, string path)
+        private static void TryDispose(StreamWriter? writer)
         {
             try
             {
-                writer.Dispose();
+                writer?.Dispose();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+            }
+        }
 
+        private static void TryDeleteFile(string path)
+        {
+            try
+            {
                 if (File.Exists(path))
                 {
                     File.Delete(path);
                 }
             }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
             }
         }

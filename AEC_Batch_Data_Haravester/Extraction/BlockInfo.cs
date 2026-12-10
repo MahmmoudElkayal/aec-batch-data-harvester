@@ -12,9 +12,11 @@ namespace AEC_Batch_Data_Haravester.Extraction
     internal static class BlockInfo
     {
         /// <summary>
-        /// For a dynamic block, Name is an anonymous "*U12"-style name, so the definition
-        /// is resolved through DynamicBlockTableRecord. A dangling or proxy reference
-        /// yields <see cref="ObjectId.Null"/> rather than losing the whole row.
+        /// The definition a user expects to see in <c>BlockDefinition</c>. For a dynamic
+        /// block, <see cref="BlockReference.Name"/> is an anonymous "*U12"-style name, so
+        /// the authored definition is resolved through <c>DynamicBlockTableRecord</c>. A
+        /// dangling or proxy reference yields <see cref="ObjectId.Null"/> rather than losing
+        /// the whole row.
         /// </summary>
         public static ObjectId DefinitionId(BlockReference block)
         {
@@ -23,6 +25,25 @@ namespace AEC_Batch_Data_Haravester.Extraction
                 return block.IsDynamicBlock
                     ? block.DynamicBlockTableRecord
                     : block.BlockTableRecord;
+            }
+            catch (AcException)
+            {
+                return ObjectId.Null;
+            }
+        }
+
+        /// <summary>
+        /// The definition that holds the geometry for this placement. For a dynamic block,
+        /// AutoCAD evaluates visibility states and stretch parameters into the anonymous
+        /// <c>*U...</c> record returned by <see cref="BlockReference.BlockTableRecord"/>;
+        /// walking <c>DynamicBlockTableRecord</c> would read the un-evaluated parameter block
+        /// with all visibility states mixed together.
+        /// </summary>
+        public static ObjectId GeometryDefinitionId(BlockReference block)
+        {
+            try
+            {
+                return block.BlockTableRecord;
             }
             catch (AcException)
             {

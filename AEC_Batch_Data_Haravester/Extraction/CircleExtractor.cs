@@ -31,7 +31,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
                 Y: center.Y,
                 Z: center.Z,
                 Length: CurveLength.TryMeasure(circle, context),
-                Area: null,
+                Area: CurveLength.TryArea(circle, context),
                 Unit: context.Unit,
                 UnitCode: context.UnitCode));
         }

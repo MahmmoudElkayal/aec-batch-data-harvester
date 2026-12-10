@@ -342,7 +342,7 @@ try {
     $dataWithoutOk = @(Get-ChildItem $rowsDir -Filter *.csv -File |
         Where-Object { $_.Name -notlike '*.attributes.csv' } |
         Where-Object {
-            -not (Test-Path (Join-Path $statusDir (
+            -not (Test-Path -LiteralPath (Join-Path $statusDir (
                 [System.IO.Path]::GetFileNameWithoutExtension($_.Name) + '.ok')))
         })
     Write-Host ("    (row files published but not yet reported: {0})" -f $dataWithoutOk.Count)
@@ -370,5 +370,5 @@ if ($script:failures -gt 0) {
     exit 1
 }
 
-Write-Host '[OK] Every Phase 3 property held.' -ForegroundColor Green
+Write-Host '[OK] Every batch integrity property held.' -ForegroundColor Green
 exit 0

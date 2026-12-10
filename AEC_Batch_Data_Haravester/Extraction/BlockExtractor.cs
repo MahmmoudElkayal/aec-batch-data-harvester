@@ -1,5 +1,6 @@
 ﻿using System.Collections.Generic;
 using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
 using Autodesk.AutoCAD.Runtime;
 using AEC_Batch_Data_Haravester.Core;
 using AcException = Autodesk.AutoCAD.Runtime.Exception;
@@ -9,6 +10,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
     /// <summary>
     /// Placed block (mechanical equipment, furniture, doors, ...), plus the attributes it
     /// carries. One block reference is one entity row and N attribute rows, in two files.
+    /// An <see cref="MInsertBlock"/> array expands to one row per grid placement.
     ///
     /// An unreadable attribute loses that attribute, never the block: the block row is the
     /// join target, and a missing tag is visibly missing whereas a missing block is
@@ -23,18 +25,95 @@ namespace AEC_Batch_Data_Haravester.Extraction
             var block = (BlockReference)entity;
             string handle = block.Handle.ToString();
             BlockTableRecord? definition = BlockInfo.Definition(context.Transaction, block);
+            string blockDefinition = BlockInfo.Name(definition);
+            bool isXref = BlockInfo.IsExternalReference(definition);
+
+            IReadOnlyList<HarvestAttributeRow> attributes = AllAttributes(block, context, handle);
+
+            if (block is MInsertBlock minsert
+                && minsert.Rows >= 1 && minsert.Columns >= 1
+                && (minsert.Rows > 1 || minsert.Columns > 1))
+            {
+                IReadOnlyList<Matrix3d> placements = InstanceTransforms(block);
+                var rows = new HarvestRow[placements.Count];
+                for (int i = 0; i < placements.Count; i++)
+                {
+                    Point3d position = context.TransformPoint(Point3d.Origin.TransformBy(placements[i]));
+                    rows[i] = BuildRow(
+                        context, block, blockDefinition, handle, position, isXref);
+                }
+
+                return new EntityExtraction(rows, attributes);
+            }
 
             // A nested insertion's Position is in its owner block's microspace, so it is
             // mapped through the context transform. At the top level that transform is
             // identity and the value is exactly what it always was.
-            var position = context.TransformPoint(block.Position);
+            Point3d singlePosition = context.TransformPoint(block.Position);
+            return new EntityExtraction(
+                new[] { BuildRow(context, block, blockDefinition, handle, singlePosition, isXref) },
+                attributes);
+        }
 
-            var row = new HarvestRow(
+        /// <summary>
+        /// Placement transforms in owner space: one for a normal block reference, or
+        /// <c>Rows * Columns</c> for an <see cref="MInsertBlock"/> array.
+        /// </summary>
+        internal static IReadOnlyList<Matrix3d> InstanceTransforms(BlockReference block)
+        {
+            try
+            {
+                if (block is MInsertBlock minsert
+                    && minsert.Rows >= 1 && minsert.Columns >= 1
+                    && (minsert.Rows > 1 || minsert.Columns > 1))
+                {
+                    Vector3d normal = minsert.Normal.IsZeroLength()
+                        ? Vector3d.ZAxis
+                        : minsert.Normal.GetNormal();
+                    Matrix3d planeToWorld = Matrix3d.PlaneToWorld(normal);
+                    Vector3d colDir = Vector3d.XAxis.RotateBy(minsert.Rotation, Vector3d.ZAxis)
+                        .TransformBy(planeToWorld);
+                    Vector3d rowDir = Vector3d.YAxis.RotateBy(minsert.Rotation, Vector3d.ZAxis)
+                        .TransformBy(planeToWorld);
+                    Matrix3d baseTransform = minsert.BlockTransform;
+
+                    var transforms = new List<Matrix3d>(minsert.Rows * minsert.Columns);
+                    for (int r = 0; r < minsert.Rows; r++)
+                    {
+                        Vector3d rowOffset = rowDir * (r * minsert.RowSpacing);
+                        for (int c = 0; c < minsert.Columns; c++)
+                        {
+                            Vector3d colOffset = colDir * (c * minsert.ColumnSpacing);
+                            transforms.Add(
+                                Matrix3d.Displacement(colOffset + rowOffset) * baseTransform);
+                        }
+                    }
+
+                    return transforms;
+                }
+
+                return new[] { block.BlockTransform };
+            }
+            catch (AcException)
+            {
+                return System.Array.Empty<Matrix3d>();
+            }
+        }
+
+        private static HarvestRow BuildRow(
+            HarvestContext context,
+            BlockReference block,
+            string blockDefinition,
+            string handle,
+            Point3d position,
+            bool isXref)
+        {
+            return new HarvestRow(
                 Drawing: context.Drawing,
                 Space: context.Space,
                 EntityType: EntityKind.Block.ToString(),
                 Name: block.Name,
-                BlockDefinition: BlockInfo.Name(definition),
+                BlockDefinition: blockDefinition,
                 Layer: block.Layer,
                 Handle: handle,
                 X: position.X,
@@ -44,9 +123,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
                 Area: null,
                 Unit: context.Unit,
                 UnitCode: context.UnitCode,
-                IsXref: BlockInfo.IsExternalReference(definition));
-
-            return new EntityExtraction(new[] { row }, AllAttributes(block, context, handle));
+                IsXref: isXref);
         }
 
         /// <summary>
@@ -62,7 +139,13 @@ namespace AEC_Batch_Data_Haravester.Extraction
         {
             List<HarvestAttributeRow> rows = Attributes(block, context, handle);
 
-            foreach (ConstantAttribute constant in context.ConstantAttributes(BlockInfo.DefinitionId(block)))
+            ObjectId definitionId = BlockInfo.GeometryDefinitionId(block);
+            if (definitionId.IsNull)
+            {
+                definitionId = BlockInfo.DefinitionId(block);
+            }
+
+            foreach (ConstantAttribute constant in context.ConstantAttributes(definitionId))
             {
                 rows.Add(new HarvestAttributeRow(
                     Drawing: context.Drawing,
@@ -103,7 +186,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
                         Drawing: context.Drawing,
                         EntityHandle: handle,
                         Tag: attribute.Tag,
-                        Value: TextValue.SingleLine(attribute.TextString),
+                        Value: TextValue.SingleLine(ReadText(attribute)),
                         IsConstant: attribute.IsConstant));
                 }
                 catch (AcException)
@@ -113,6 +196,26 @@ namespace AEC_Batch_Data_Haravester.Extraction
             }
 
             return rows;
+        }
+
+        private static string ReadText(AttributeReference attribute)
+        {
+            if (attribute.IsMTextAttribute)
+            {
+                try
+                {
+                    using MText? mtext = attribute.MTextAttribute;
+                    if (mtext is not null)
+                    {
+                        return mtext.Text;
+                    }
+                }
+                catch (AcException)
+                {
+                }
+            }
+
+            return attribute.TextString;
         }
     }
 }

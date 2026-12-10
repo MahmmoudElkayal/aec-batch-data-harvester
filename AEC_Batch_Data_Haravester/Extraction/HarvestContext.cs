@@ -33,6 +33,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
             : this(
                 transaction, drawing, space, unit, unitCode,
                 Matrix3d.Identity, Array.Empty<BlockContainer>(), isXref: false,
+                effectiveParentLayer: string.Empty,
                 new Dictionary<ObjectId, ConstantAttribute[]>())
         {
         }
@@ -46,6 +47,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
             Matrix3d transform,
             BlockContainer[] containers,
             bool isXref,
+            string effectiveParentLayer,
             Dictionary<ObjectId, ConstantAttribute[]> constantAttributes)
         {
             Transaction = transaction;
@@ -56,8 +58,10 @@ namespace AEC_Batch_Data_Haravester.Extraction
             Transform = transform;
             _containers = containers;
             IsXref = isXref;
+            EffectiveParentLayer = effectiveParentLayer;
             _constantAttributes = constantAttributes;
             Container = BuildContainer(containers);
+            IsUniformScale = containers.Length == 0 || CheckUniformScale(transform);
         }
 
         public Transaction Transaction { get; }
@@ -89,6 +93,36 @@ namespace AEC_Batch_Data_Haravester.Extraction
         public bool IsXref { get; }
 
         /// <summary>
+        /// Effective layer of the innermost enclosing block reference, after resolving layer
+        /// "0" inheritance along the ancestor chain. Empty at the top level.
+        /// </summary>
+        public string EffectiveParentLayer { get; }
+
+        /// <summary>
+        /// True when <see cref="Transform"/> scales all three orthogonal axes equally (allowing
+        /// rotation, translation, and mirror reflections). Non-uniform or sheared block scales
+        /// need true geometric measurement instead of scalar length multiplication.
+        /// </summary>
+        public bool IsUniformScale { get; }
+
+        /// <summary>
+        /// Maps a nested entity's layer to its effective drawing layer. In AutoCAD, geometry
+        /// authored on layer "0" inside a block inherits the insertion's layer (recursively
+        /// up the block chain); entities on any named layer keep their own layer.
+        /// </summary>
+        public string ResolveLayer(string entityLayer)
+        {
+            if (Depth > 0
+                && string.Equals(entityLayer, "0", StringComparison.Ordinal)
+                && EffectiveParentLayer.Length > 0)
+            {
+                return EffectiveParentLayer;
+            }
+
+            return entityLayer;
+        }
+
+        /// <summary>
         /// The context for an entity inside a block definition.
         ///
         /// <paramref name="blockTransform"/> maps the definition's microspace (MCS) to the
@@ -104,6 +138,8 @@ namespace AEC_Batch_Data_Haravester.Extraction
             Array.Copy(_containers, containers, _containers.Length);
             containers[_containers.Length] = container;
 
+            string effectiveLayer = ResolveLayer(container.Layer);
+
             return new HarvestContext(
                 Transaction,
                 Drawing,
@@ -113,6 +149,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
                 Transform * blockTransform,
                 containers,
                 IsXref || container.IsXref,
+                effectiveLayer,
                 _constantAttributes);
         }
 
@@ -131,28 +168,79 @@ namespace AEC_Batch_Data_Haravester.Extraction
         public double ScaleLength(double length) => length * Scale;
 
         /// <summary>
-        /// How much a planar area grows under <see cref="Transform"/>: the magnitude of the
-        /// cross product of the transformed X and Y unit vectors. This is exact for any
-        /// affine block transform, including a non-uniform scale, where squaring
-        /// <see cref="Scale"/> would over-report by the largest axis ratio.
+        /// How much a planar area on the XY plane grows under <see cref="Transform"/>.
         /// </summary>
-        public double AreaScale
+        public double AreaScale => AreaScaleForNormal(Vector3d.ZAxis);
+
+        /// <summary>
+        /// How much a planar area on the plane perpendicular to <paramref name="normal"/> grows
+        /// under <see cref="Transform"/>: the magnitude of the cross product of the transformed
+        /// plane unit vectors. Exact for any affine block transform, including non-uniform
+        /// scales and 3D orientations.
+        /// </summary>
+        public double AreaScaleForNormal(Vector3d normal)
         {
-            get
+            if (Depth == 0)
             {
-                Point3d origin = TransformPoint(Point3d.Origin);
-                Point3d alongX = TransformPoint(new Point3d(1.0, 0.0, 0.0));
-                Point3d alongY = TransformPoint(new Point3d(0.0, 1.0, 0.0));
-
-                var x = new Vector3d(alongX.X - origin.X, alongX.Y - origin.Y, alongX.Z - origin.Z);
-                var y = new Vector3d(alongY.X - origin.X, alongY.Y - origin.Y, alongY.Z - origin.Z);
-
-                return x.CrossProduct(y).Length;
+                return 1.0;
             }
+
+            Vector3d unitNormal = normal.IsZeroLength() ? Vector3d.ZAxis : normal.GetNormal();
+            Matrix3d planeToWorld = Matrix3d.PlaneToWorld(unitNormal);
+            Vector3d u = Vector3d.XAxis.TransformBy(planeToWorld);
+            Vector3d v = Vector3d.YAxis.TransformBy(planeToWorld);
+
+            Point3d origin = TransformPoint(Point3d.Origin);
+            Point3d alongU = TransformPoint(Point3d.Origin + u);
+            Point3d alongV = TransformPoint(Point3d.Origin + v);
+
+            var lu = new Vector3d(alongU.X - origin.X, alongU.Y - origin.Y, alongU.Z - origin.Z);
+            var lv = new Vector3d(alongV.X - origin.X, alongV.Y - origin.Y, alongV.Z - origin.Z);
+
+            return lu.CrossProduct(lv).Length;
         }
 
         /// <summary>Apply <see cref="AreaScale"/> to an area measured in block space.</summary>
         public double ScaleArea(double area) => area * AreaScale;
+
+        /// <summary>Apply <see cref="AreaScaleForNormal"/> to an area on <paramref name="normal"/>.</summary>
+        public double ScaleArea(double area, Vector3d normal) => area * AreaScaleForNormal(normal);
+
+        private static bool CheckUniformScale(Matrix3d transform)
+        {
+            Point3d origin = Point3d.Origin.TransformBy(transform);
+            Point3d px = new Point3d(1.0, 0.0, 0.0).TransformBy(transform);
+            Point3d py = new Point3d(0.0, 1.0, 0.0).TransformBy(transform);
+            Point3d pz = new Point3d(0.0, 0.0, 1.0).TransformBy(transform);
+
+            var ex = new Vector3d(px.X - origin.X, px.Y - origin.Y, px.Z - origin.Z);
+            var ey = new Vector3d(py.X - origin.X, py.Y - origin.Y, py.Z - origin.Z);
+            var ez = new Vector3d(pz.X - origin.X, pz.Y - origin.Y, pz.Z - origin.Z);
+
+            double lx = ex.Length;
+            double ly = ey.Length;
+            double lz = ez.Length;
+            double maxLen = Math.Max(lx, Math.Max(ly, lz));
+            if (maxLen <= 1e-12)
+            {
+                return true;
+            }
+
+            const double tol = 1e-6;
+            if (Math.Abs(lx - ly) > tol * maxLen || Math.Abs(lx - lz) > tol * maxLen)
+            {
+                return false;
+            }
+
+            if (Math.Abs(ex.DotProduct(ey)) > tol * lx * ly
+                || Math.Abs(ex.DotProduct(ez)) > tol * lx * lz
+                || Math.Abs(ey.DotProduct(ez)) > tol * ly * lz)
+            {
+                return false;
+            }
+
+            return true;
+        }
 
         /// <summary>
         /// The constant attributes of a block definition, in definition order.
@@ -196,7 +284,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
                             if (Transaction.GetObject(id, OpenMode.ForRead) is AttributeDefinition attribute
                                 && attribute.Constant)
                             {
-                                found.Add(new ConstantAttribute(attribute.Tag, attribute.TextString));
+                                found.Add(new ConstantAttribute(attribute.Tag, ReadText(attribute)));
                             }
                         }
                         catch (AcException)
@@ -214,6 +302,26 @@ namespace AEC_Batch_Data_Haravester.Extraction
             ConstantAttribute[] result = found.ToArray();
             _constantAttributes[definitionId] = result;
             return result;
+        }
+
+        private static string ReadText(AttributeDefinition attribute)
+        {
+            if (attribute.IsMTextAttributeDefinition)
+            {
+                try
+                {
+                    using MText? mtext = attribute.MTextAttributeDefinition;
+                    if (mtext is not null)
+                    {
+                        return mtext.Text;
+                    }
+                }
+                catch (AcException)
+                {
+                }
+            }
+
+            return attribute.TextString;
         }
 
         /// <summary>
@@ -270,7 +378,8 @@ namespace AEC_Batch_Data_Haravester.Extraction
     /// reference whose definition is an external drawing, so every row below it can say
     /// that it came from outside this file.
     /// </summary>
-    public readonly record struct BlockContainer(string Name, string Handle, bool IsXref);
+    public readonly record struct BlockContainer(
+        string Name, string Handle, bool IsXref, string Layer = "");
 
     /// <summary>One constant attribute: the tag and the value every insertion shares.</summary>
     public readonly record struct ConstantAttribute(string Tag, string Value);

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
 using Autodesk.AutoCAD.Runtime;
 using AEC_Batch_Data_Haravester.Core;
 using AEC_Batch_Data_Haravester.Output;
@@ -101,19 +102,29 @@ namespace AEC_Batch_Data_Haravester.Extraction
             // batch engine opens side databases that have neither.
             if (tr.GetObject(db.BlockTableId, OpenMode.ForRead) is BlockTable blockTable)
             {
+                if (_includeNestedBlocks)
+                {
+                    RecordUnresolvedXrefs(blockTable, tr, unsupported);
+                }
+
                 foreach (ObjectId id in blockTable)
                 {
-                    if (id == modelSpaceId)
+                    if (id == modelSpaceId || id.IsErased)
                     {
                         continue;
                     }
 
-                    if (tr.GetObject(id, OpenMode.ForRead) is not BlockTableRecord space)
+                    BlockTableRecord? space;
+                    try
+                    {
+                        space = tr.GetObject(id, OpenMode.ForRead) as BlockTableRecord;
+                    }
+                    catch (AcException)
                     {
                         continue;
                     }
 
-                    if (!space.IsLayout)
+                    if (space is null || !space.IsLayout)
                     {
                         continue;
                     }
@@ -183,7 +194,6 @@ namespace AEC_Batch_Data_Haravester.Extraction
                 catch (AcException)
                 {
                     unsupported.Add(UnsupportedEntities.UnresolvedClass);
-                    skipped++;
                     continue;
                 }
 
@@ -196,7 +206,6 @@ namespace AEC_Batch_Data_Haravester.Extraction
                 {
                     // An object whose class cannot even be resolved is not readable.
                     unsupported.Add(ClassKey(entityClass));
-                    skipped++;
                     continue;
                 }
 
@@ -214,6 +223,12 @@ namespace AEC_Batch_Data_Haravester.Extraction
                 catch (AcException)
                 {
                     skipped++;
+                    continue;
+                }
+                catch (System.Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    skipped++;
+                    unsupported.Add("(error:" + ex.GetType().Name + ")");
                     continue;
                 }
 
@@ -247,6 +262,12 @@ namespace AEC_Batch_Data_Haravester.Extraction
                     skipped++;
                     continue;
                 }
+                catch (System.Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    skipped++;
+                    unsupported.Add("(error:" + ex.GetType().Name + ")");
+                    continue;
+                }
 
                 Stamp(rowBuffer, attributeBuffer, context);
 
@@ -262,12 +283,15 @@ namespace AEC_Batch_Data_Haravester.Extraction
 
                 if (_includeNestedBlocks && entity is BlockReference block)
                 {
-                    SpaceTotals nested = ScanBlockDefinition(
-                        block, context, sink, unsupported, path);
+                    foreach (Matrix3d instanceTransform in BlockExtractor.InstanceTransforms(block))
+                    {
+                        SpaceTotals nested = ScanBlockDefinition(
+                            block, instanceTransform, context, sink, unsupported, path);
 
-                    written += nested.Rows;
-                    attributes += nested.Attributes;
-                    skipped += nested.Skipped;
+                        written += nested.Rows;
+                        attributes += nested.Attributes;
+                        skipped += nested.Skipped;
+                    }
                 }
             }
 
@@ -283,6 +307,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
         /// </summary>
         private SpaceTotals ScanBlockDefinition(
             BlockReference block,
+            Matrix3d blockTransform,
             HarvestContext parent,
             IRowSink sink,
             UnsupportedEntities unsupported,
@@ -290,11 +315,19 @@ namespace AEC_Batch_Data_Haravester.Extraction
         {
             if (parent.Depth >= MaxBlockDepth)
             {
+                unsupported.Add("(nested-depth-limit)");
                 return default;
             }
 
-            ObjectId definitionId = BlockInfo.DefinitionId(block);
-            if (definitionId.IsNull || path.Contains(definitionId))
+            // Walk the evaluated geometry definition (anonymous *U... for dynamic blocks)
+            // while naming the container from the authored dynamic block definition when known.
+            ObjectId geometryId = BlockInfo.GeometryDefinitionId(block);
+            if (geometryId.IsNull)
+            {
+                geometryId = BlockInfo.DefinitionId(block);
+            }
+
+            if (geometryId.IsNull || path.Contains(geometryId))
             {
                 return default;
             }
@@ -302,7 +335,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
             BlockTableRecord? definition;
             try
             {
-                definition = parent.Transaction.GetObject(definitionId, OpenMode.ForRead)
+                definition = parent.Transaction.GetObject(geometryId, OpenMode.ForRead)
                     as BlockTableRecord;
             }
             catch (AcException)
@@ -317,38 +350,34 @@ namespace AEC_Batch_Data_Haravester.Extraction
                 return default;
             }
 
-            Autodesk.AutoCAD.Geometry.Matrix3d blockTransform;
-            try
-            {
-                blockTransform = block.BlockTransform;
-            }
-            catch (AcException)
-            {
-                return default;
-            }
+            BlockTableRecord? reportedDefinition = BlockInfo.Definition(parent.Transaction, block);
+            string containerName = BlockInfo.Name(reportedDefinition ?? definition);
+            bool isXref = BlockInfo.IsExternalReference(reportedDefinition ?? definition);
+            string insertionLayer = parent.ResolveLayer(block.Layer);
 
             HarvestContext child = parent.EnterBlock(
                 blockTransform,
                 new BlockContainer(
-                    BlockInfo.Name(definition),
+                    containerName,
                     block.Handle.ToString(),
-                    BlockInfo.IsExternalReference(definition)));
+                    isXref,
+                    insertionLayer));
 
-            path.Add(definitionId);
+            path.Add(geometryId);
             try
             {
                 return ScanEntities(definition, child, sink, unsupported, path);
             }
             finally
             {
-                path.Remove(definitionId);
+                path.Remove(geometryId);
             }
         }
 
         /// <summary>
-        /// Copy the context's provenance onto every row an extractor produced. Doing it
-        /// here rather than in each extractor keeps that knowledge in one place and means
-        /// no extractor can forget it.
+        /// Copy the context's provenance and resolved layer onto every row an extractor
+        /// produced. Doing it here rather than in each extractor keeps that knowledge in
+        /// one place and means no extractor can forget it.
         /// </summary>
         private static void Stamp(
             List<HarvestRow> rows,
@@ -360,6 +389,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
                 HarvestRow row = rows[i];
                 rows[i] = row with
                 {
+                    Layer = context.ResolveLayer(row.Layer),
                     Container = context.Container,
                     Depth = context.Depth,
                     IsXref = row.IsXref || context.IsXref
@@ -372,6 +402,31 @@ namespace AEC_Batch_Data_Haravester.Extraction
             }
         }
 
+        private static void RecordUnresolvedXrefs(
+            BlockTable blockTable, Transaction tr, UnsupportedEntities unsupported)
+        {
+            foreach (ObjectId id in blockTable)
+            {
+                if (id.IsErased)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if (tr.GetObject(id, OpenMode.ForRead) is BlockTableRecord btr
+                        && btr.IsFromExternalReference
+                        && btr.XrefStatus != XrefStatus.Resolved)
+                    {
+                        unsupported.Add("(xref-unresolved)");
+                    }
+                }
+                catch (AcException)
+                {
+                }
+            }
+        }
+
         /// <summary>
         /// The name a person would use for the entity: the DXF name ("HATCH", "DIMENSION",
         /// "ACAD_PROXY_ENTITY"), falling back to the .NET class name for classes that do
@@ -380,8 +435,15 @@ namespace AEC_Batch_Data_Haravester.Extraction
         /// </summary>
         private static string ClassKey(RXClass entityClass)
         {
-            string? dxf = entityClass.DxfName;
-            return string.IsNullOrWhiteSpace(dxf) ? entityClass.Name : dxf!;
+            try
+            {
+                string? dxf = entityClass.DxfName;
+                return string.IsNullOrWhiteSpace(dxf) ? entityClass.Name : dxf!;
+            }
+            catch (AcException)
+            {
+                return UnsupportedEntities.UnresolvedClass;
+            }
         }
 
         private readonly struct SpaceTotals
