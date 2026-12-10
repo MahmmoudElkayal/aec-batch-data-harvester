@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Text;
 using AEC_Batch_Data_Haravester.Core;
 
 namespace AEC_Batch_Data_Haravester.Output
@@ -40,7 +41,18 @@ namespace AEC_Batch_Data_Haravester.Output
 
         public string Row(HarvestAttributeRow row)
         {
-            return string.Join(",", Columns.Select(c => Cell(c.Get(row))));
+            var sb = new StringBuilder(160);
+            for (int i = 0; i < Columns.Length; i++)
+            {
+                if (i > 0)
+                {
+                    sb.Append(',');
+                }
+
+                sb.Append(Cell(Columns[i].Get(row)));
+            }
+
+            return sb.ToString();
         }
 
         /// <summary>Column names, for tests and documentation.</summary>
@@ -51,7 +63,9 @@ namespace AEC_Batch_Data_Haravester.Output
 
         private string Cell(string value)
         {
-            return CsvFormatter.Escape(_excelSafe ? CsvFormatter.ExcelGuard(value) : value);
+            string flattened = CsvFormatter.Flatten(value);
+            return CsvFormatter.Escape(
+                _excelSafe ? CsvFormatter.ExcelGuard(flattened) : flattened);
         }
     }
 }

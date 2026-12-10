@@ -16,16 +16,39 @@
 #>
 [CmdletBinding()]
 param(
+    [ValidatePattern('^[A-Za-z0-9_-]+$')]
     [string]$Lang    = 'ENU',
+    [ValidatePattern('^[0-9]+$')]
     [string]$Version = '2026',
     [string]$OutDir  = '',
     [switch]$Force
 )
 
+Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+function Write-Utf8NoBom([string]$path, [string]$text) {
+    $temp = $path + '.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp'
+    try {
+        [System.IO.File]::WriteAllText($temp, $text, $utf8NoBom)
+        if ([System.IO.File]::Exists($path)) {
+            [System.IO.File]::Replace($temp, $path, [NullString]::Value)
+        }
+        else {
+            [System.IO.File]::Move($temp, $path)
+        }
+    }
+    finally {
+        if ([System.IO.File]::Exists($temp)) {
+            Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $OutDir) { $OutDir = Join-Path $scriptDir '..\docs\autocad-2026' }
+$OutDir = [System.IO.Path]::GetFullPath($OutDir)
 
 $baseUrl = "https://help.autodesk.com/view/OARX/$Version/$Lang"
 $tocUrl  = "$baseUrl/data/toctree.json"
@@ -33,25 +56,51 @@ $tocUrl  = "$baseUrl/data/toctree.json"
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $rawPath = Join-Path $OutDir '_toctree.raw.json'
-if ($Force -or -not (Test-Path $rawPath)) {
-    Write-Host "Downloading $tocUrl ..."
-    Invoke-WebRequest -Uri $tocUrl -OutFile $rawPath -UseBasicParsing
-}
-Write-Host ("TOC size: {0:n0} bytes" -f (Get-Item $rawPath).Length)
 
-$toc = Get-Content $rawPath -Raw | ConvertFrom-Json
+function Get-TocRaw([bool]$forceDownload) {
+    if ($forceDownload -or -not (Test-Path -LiteralPath $rawPath -PathType Leaf)) {
+        $tmpRaw = $rawPath + '.tmp'
+        Write-Host "Downloading $tocUrl ..."
+        Invoke-WebRequest -Uri $tocUrl -OutFile $tmpRaw -UseBasicParsing -TimeoutSec 60
+        $null = [System.IO.File]::ReadAllText($tmpRaw) | ConvertFrom-Json
+        if ([System.IO.File]::Exists($rawPath)) {
+            [System.IO.File]::Replace($tmpRaw, $rawPath, [NullString]::Value)
+        }
+        else {
+            [System.IO.File]::Move($tmpRaw, $rawPath)
+        }
+    }
+    Write-Host ("TOC size: {0:n0} bytes" -f (Get-Item -LiteralPath $rawPath).Length)
+    return ([System.IO.File]::ReadAllText($rawPath) | ConvertFrom-Json)
+}
+
+try {
+    $toc = Get-TocRaw ([bool]$Force)
+}
+catch {
+    if (-not $Force) {
+        Write-Host "[WARN] Cached TOC failed to parse ($($_.Exception.Message)); re-downloading..."
+        $toc = Get-TocRaw $true
+    }
+    else {
+        throw
+    }
+}
 
 # --- helpers ---------------------------------------------------------------
 function Get-ViewerUrl([object]$Node) {
-    if ($Node.id) { return "$baseUrl/?guid=$($Node.id)" }
-    if ($Node.ln) { return "https://help.autodesk.com$($Node.ln)" }
+    $idProp = $Node.PSObject.Properties['id']
+    if ($idProp -and $idProp.Value) { return "$baseUrl/?guid=$($idProp.Value)" }
+    $lnProp = $Node.PSObject.Properties['ln']
+    if ($lnProp -and $lnProp.Value) { return "https://help.autodesk.com$($lnProp.Value)" }
     return $baseUrl
 }
 
 function Get-PageCount([object]$Node) {
-    if (-not $Node.children) { return 0 }
+    $chProp = $Node.PSObject.Properties['children']
+    if (-not $chProp -or -not $chProp.Value) { return 0 }
     $n = 0
-    foreach ($c in $Node.children) { $n += 1 + (Get-PageCount $c) }
+    foreach ($c in $chProp.Value) { $n += 1 + (Get-PageCount $c) }
     return $n
 }
 
@@ -66,13 +115,15 @@ function New-TreeMarkdown {
     $script:sb = [System.Text.StringBuilder]::new()
     function Add-Node([object]$n, [int]$depth, [int]$maxDepth) {
         $pad   = '    ' * $depth
-        $title = if ($n.ttl) { $n.ttl } else { '(untitled)' }
+        $ttlProp = $n.PSObject.Properties['ttl']
+        $title = if ($ttlProp -and $ttlProp.Value) { $ttlProp.Value } else { '(untitled)' }
         $url   = Get-ViewerUrl $n
-        $pages = if ($n.children) { Get-PageCount $n } else { 0 }
+        $pages = Get-PageCount $n
         $note  = if ($pages -gt 0 -and $depth -le 1) { "  _($pages pages)_" } else { '' }
         [void]$script:sb.AppendLine("$pad- [$title]($url)$note")
-        if ($n.children -and $depth -lt $maxDepth) {
-            foreach ($c in $n.children) { Add-Node $c ($depth + 1) $maxDepth }
+        $chProp = $n.PSObject.Properties['children']
+        if ($chProp -and $chProp.Value -and $depth -lt $maxDepth) {
+            foreach ($c in $chProp.Value) { Add-Node $c ($depth + 1) $maxDepth }
         }
     }
 
@@ -81,39 +132,48 @@ function New-TreeMarkdown {
     [void]$script:sb.AppendLine()
     [void]$script:sb.AppendLine("_Generated $(Get-Date -Format 'yyyy-MM-dd HH:mm') from $tocUrl._")
 
-    Set-Content -Path $Path -Value $script:sb.ToString() -Encoding utf8
-    Write-Host ("  -> {0} ({1:n0} lines)" -f (Split-Path $Path -Leaf), $script:sb.Length)
+    $text = $script:sb.ToString()
+    Write-Utf8NoBom $Path $text
+    $lineCount = ($text.TrimEnd("`r", "`n") -split "`r?`n").Count
+    Write-Host ("  -> {0} ({1:n0} lines)" -f (Split-Path $Path -Leaf), $lineCount)
 }
 
 # --- locate the ObjectARX book --------------------------------------------
-$book = $toc.books | Where-Object { $_.id -eq 'OARX-Header_id' }
-if (-not $book) { throw "ObjectARX book not found in TOC." }
+$book = @($toc.books | Where-Object { $_.id -eq 'OARX-Header_id' }) | Select-Object -First 1
+if (-not $book) { throw 'ObjectARX book not found in TOC.' }
 
-$netDev  = $book.children | Where-Object { $_.ttl -like '*Managed .NET Developer*' }
-$devGuide= $book.children | Where-Object { $_.ttl -like 'ObjectARX: Developer*' }
-$netRef  = $book.children | Where-Object { $_.ttl -like '*Managed .NET Reference*' }
+$netDev   = @($book.children | Where-Object { $_.ttl -like '*Managed .NET Developer*' }) | Select-Object -First 1
+$devGuide = @($book.children | Where-Object { $_.ttl -like 'ObjectARX: Developer*' }) | Select-Object -First 1
+$netRef   = @($book.children | Where-Object { $_.ttl -like '*Managed .NET Reference*' }) | Select-Object -First 1
 
 # --- 1. flat CSV of everything -------------------------------------------
 Write-Host 'Building flat CSV index...'
 $rows = [System.Collections.Generic.List[object]]::new()
 function Add-Rows([object]$n, [int]$depth, [string]$parent, [string]$chapter) {
-    $title = if ($n.ttl) { $n.ttl } else { '(untitled)' }
+    $ttlProp = $n.PSObject.Properties['ttl']
+    $idProp = $n.PSObject.Properties['id']
+    $lnProp = $n.PSObject.Properties['ln']
+    $chProp = $n.PSObject.Properties['children']
+    $title = if ($ttlProp -and $ttlProp.Value) { $ttlProp.Value } else { '(untitled)' }
     $rows.Add([pscustomobject]@{
         Book   = $chapter
         Depth  = $depth
         Title  = $title
-        Id     = $n.id
+        Id     = if ($idProp) { $idProp.Value } else { $null }
         Url    = (Get-ViewerUrl $n)
-        Source = $n.ln
+        Source = if ($lnProp) { $lnProp.Value } else { $null }
         Parent = $parent
     })
-    if ($n.children) { foreach ($c in $n.children) { Add-Rows $c ($depth + 1) $title $chapter } }
+    if ($chProp -and $chProp.Value) { foreach ($c in $chProp.Value) { Add-Rows $c ($depth + 1) $title $chapter } }
 }
 foreach ($c in $book.children) {
-    $chapterName = if ($c.ttl) { $c.ttl } else { '(untitled)' }
+    $ttlProp = $c.PSObject.Properties['ttl']
+    $chapterName = if ($ttlProp -and $ttlProp.Value) { $ttlProp.Value } else { '(untitled)' }
     Add-Rows $c 0 '' $chapterName
 }
-$rows | Export-Csv -Path (Join-Path $OutDir 'objectarx-toc.csv') -NoTypeInformation -Encoding utf8
+$tocCsvText = ($rows | ConvertTo-Csv -NoTypeInformation) -join "`r`n"
+if ($tocCsvText.Length -gt 0) { $tocCsvText += "`r`n" }
+Write-Utf8NoBom (Join-Path $OutDir 'objectarx-toc.csv') $tocCsvText
 Write-Host ("  -> objectarx-toc.csv ({0:n0} rows)" -f $rows.Count)
 
 # --- 2. Managed .NET Developer's Guide -----------------------------------
@@ -154,19 +214,20 @@ if ($netRef) {
     [void]$sb2.AppendLine()
     foreach ($ns in $netRef.children) {
         if ($ns.ttl -notlike '*Namespace*') { continue }
-        $types = if ($ns.children) { $ns.children.Count } else { 0 }
+        $nsChildren = $ns.PSObject.Properties['children']
+        $types = if ($nsChildren -and $nsChildren.Value) { @($nsChildren.Value).Count } else { 0 }
         [void]$sb2.AppendLine("## [$($ns.ttl)]($(Get-ViewerUrl $ns))")
         [void]$sb2.AppendLine()
         [void]$sb2.AppendLine("_$(Get-PageCount $ns) pages, $types top-level types._")
         [void]$sb2.AppendLine()
-        if ($ns.children) {
-            foreach ($t in $ns.children) {
+        if ($nsChildren -and $nsChildren.Value) {
+            foreach ($t in $nsChildren.Value) {
                 [void]$sb2.AppendLine("- [$($t.ttl)]($(Get-ViewerUrl $t))")
             }
         }
         [void]$sb2.AppendLine()
     }
-    Set-Content -Path (Join-Path $OutDir 'managed-net-reference-index.md') -Value $sb2.ToString() -Encoding utf8
+    Write-Utf8NoBom (Join-Path $OutDir 'managed-net-reference-index.md') $sb2.ToString()
     Write-Host '  -> managed-net-reference-index.md'
 }
 
@@ -176,16 +237,19 @@ $inv = [System.Collections.Generic.List[object]]::new()
 if ($netRef -and $netRef.children) {
     foreach ($c in $netRef.children) {
         if ($c.ttl -like '*Namespace*') {
+            $chProp = $c.PSObject.Properties['children']
             $inv.Add([pscustomobject]@{
                 Namespace = ($c.ttl -replace '\s+Namespace$', '')
                 Pages     = (1 + (Get-PageCount $c))
-                TopLevel  = if ($c.children) { $c.children.Count } else { 0 }
+                TopLevel  = if ($chProp -and $chProp.Value) { @($chProp.Value).Count } else { 0 }
                 Url       = (Get-ViewerUrl $c)
             })
         }
     }
 }
-$inv | Sort-Object Pages -Descending | Export-Csv -Path (Join-Path $OutDir 'namespaces.csv') -NoTypeInformation -Encoding utf8
+$invCsvText = ($inv | Sort-Object Pages -Descending | ConvertTo-Csv -NoTypeInformation) -join "`r`n"
+if ($invCsvText.Length -gt 0) { $invCsvText += "`r`n" }
+Write-Utf8NoBom (Join-Path $OutDir 'namespaces.csv') $invCsvText
 Write-Host ("  -> namespaces.csv ({0} namespaces)" -f $inv.Count)
 
 Write-Host ''

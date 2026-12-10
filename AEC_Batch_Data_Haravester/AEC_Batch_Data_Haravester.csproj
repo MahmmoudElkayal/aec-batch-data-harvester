@@ -12,9 +12,15 @@
 		<RootNamespace>AEC_Batch_Data_Haravester</RootNamespace>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
+		<WarningsAsErrors>nullable</WarningsAsErrors>
 		<!-- Read into the status file as "tool". Keep in step with the release tag. -->
 		<Version>0.5.0</Version>
 	</PropertyGroup>
+
+	<Target Name="CheckAutoCadReferences" BeforeTargets="BeforeBuild">
+		<Error Condition="!Exists('$(AcadDir)accoremgd.dll') or !Exists('$(AcadDir)acdbmgd.dll')"
+		       Text="AutoCAD 2026 assemblies were not found under '$(AcadDir)'. Set -p:AcadDir=&quot;C:\Path\To\AutoCAD 2026\&quot; to build the plug-in." />
+	</Target>
 
 	<ItemGroup>
 		<!--
@@ -33,10 +39,6 @@
 		</Reference>
 		<Reference Include="acdbmgd">
 			<HintPath>$(AcadDir)acdbmgd.dll</HintPath>
-			<Private>false</Private>
-		</Reference>
-		<Reference Include="acmgd">
-			<HintPath>$(AcadDir)acmgd.dll</HintPath>
 			<Private>false</Private>
 		</Reference>
 	</ItemGroup>

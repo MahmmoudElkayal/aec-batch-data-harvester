@@ -1,0 +1,12 @@
+# Line-ending and diff policy.
+#
+# The golden baseline is compared byte-for-byte (SHA-256 in tests/golden/summary.csv),
+# so git must never translate its line endings: a CRLF -> LF checkout on a Unix host
+# would fail the baseline check for a reason that has nothing to do with the harvester.
+* text=auto
+tests/golden/*.csv -text
+
+# Files that are parsed by Windows PowerShell 5.1 and cmd.exe: keep CRLF on every host.
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.scr text eol=crlf

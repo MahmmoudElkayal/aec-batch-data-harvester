@@ -17,7 +17,8 @@ namespace AEC_Batch_Data_Haravester.Extraction
         public EntityExtraction Extract(Entity entity, HarvestContext context)
         {
             var text = (DBText)entity;
-            Point3d position = context.TransformPoint(text.Position);
+            Point3d anchor = UsesAlignmentPoint(text) ? text.AlignmentPoint : text.Position;
+            Point3d position = context.TransformPoint(anchor);
 
             return EntityExtraction.FromRow(new HarvestRow(
                 Drawing: context.Drawing,
@@ -34,6 +35,16 @@ namespace AEC_Batch_Data_Haravester.Extraction
                 Area: null,
                 Unit: context.Unit,
                 UnitCode: context.UnitCode));
+        }
+
+        private static bool UsesAlignmentPoint(DBText text)
+        {
+            // For centered/right/middle-aligned DBText, Position can remain (0,0,0) while
+            // AlignmentPoint carries the placement coordinate; Left/Align/Fit anchor at Position.
+            return (text.HorizontalMode != TextHorizontalMode.TextLeft
+                    && text.HorizontalMode != TextHorizontalMode.TextAlign
+                    && text.HorizontalMode != TextHorizontalMode.TextFit)
+                || text.VerticalMode != TextVerticalMode.TextBase;
         }
     }
 }

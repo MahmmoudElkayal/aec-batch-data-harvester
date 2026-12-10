@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 
 namespace AEC_Batch_Data_Haravester.Core
 {
@@ -58,7 +59,8 @@ namespace AEC_Batch_Data_Haravester.Core
 
         /// <summary>
         /// Ordinal order, so the same drawing always produces the same status line. The
-        /// status file is compared byte for byte by the integrity checks.
+        /// status file is compared byte for byte by the integrity checks. The wrapper is
+        /// read-only: a finished result is data, not a place to keep counting.
         /// </summary>
         public IReadOnlyDictionary<string, int> ToSortedDictionary()
         {
@@ -68,7 +70,7 @@ namespace AEC_Batch_Data_Haravester.Core
                 sorted[pair.Key] = pair.Value;
             }
 
-            return sorted;
+            return new ReadOnlyDictionary<string, int>(sorted);
         }
     }
 }

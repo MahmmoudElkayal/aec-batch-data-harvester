@@ -1,10 +1,16 @@
 name: ci
 
-# The plug-in itself cannot be built here: it references acdbmgd/acmgd/acmgd from an
+# The plug-in itself cannot be built here: it references accoremgd/acdbmgd from an
 # AutoCAD install, which a hosted runner does not have. What *can* be built and run is the
 # AutoCAD-free half - the row model, CSV contract, status payload and batch summary - plus
 # the acceptance checks that exercise it. That is the whole point of the project split:
 # a machine without AutoCAD can still prove the logic is correct.
+#
+# Everything else in this workflow is AutoCAD-free too: PowerShell syntax (in both the
+# PowerShell 7 that CI defaults to and the Windows PowerShell 5.1 that RunPipeline.bat
+# actually invokes), the manifest/merge self-tests, and two cheap consistency gates that
+# catch the drift a reader cannot see - a schema number that disagrees between the engine
+# and the supervisors, and a golden file whose bytes no longer match its recorded hash.
 
 on:
   push:
@@ -23,6 +29,7 @@ jobs:
   checks:
     name: acceptance checks (no AutoCAD)
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
 
@@ -37,13 +44,25 @@ jobs:
         run: dotnet build tests/Harvest.Checks/Harvest.Checks.csproj -c Release --nologo
 
       - name: Run the acceptance checks
-        run: .\tests\Harvest.Checks\bin\Release\net10.0\Harvest.Checks.exe
+        shell: pwsh
+        run: |
+          & .\tests\Harvest.Checks\bin\Release\net10.0\Harvest.Checks.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # "51 passed" could equally mean the checks never ran or the runner cannot report a
+      # failure. This mode makes one check fail on purpose and asserts it is reported.
+      - name: Prove the check runner can fail
+        shell: pwsh
+        run: |
+          & .\tests\Harvest.Checks\bin\Release\net10.0\Harvest.Checks.exe --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # The tools are PowerShell, so a syntax error is invisible to dotnet build and would
       # only surface when someone runs the pipeline. Parse them all in CI instead.
-      - name: Parse every PowerShell tool
+      - name: Parse every PowerShell tool (PowerShell 7)
         shell: pwsh
         run: |
+          Write-Host "PowerShell $($PSVersionTable.PSVersion)"
           $errors = @()
           Get-ChildItem tools -Filter *.ps1 -File | ForEach-Object {
             $tokens = $null
@@ -58,8 +77,226 @@ jobs:
             $errors | ForEach-Object { Write-Host "::error::$_" }
             exit 1
           }
-          Write-Host 'All PowerShell tools parse.'
+          Write-Host 'All PowerShell tools parse under PowerShell 7.'
+
+      # RunPipeline.bat calls `powershell`, i.e. Windows PowerShell 5.1. A tool that parses
+      # under pwsh 7 can still fail there (operators, null-coalescing, ternary), and that
+      # failure would only appear on an operator's machine, mid-batch.
+      - name: Parse every PowerShell tool (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          Write-Host "PowerShell $($PSVersionTable.PSVersion)"
+          $errors = @()
+          Get-ChildItem tools -Filter *.ps1 -File | ForEach-Object {
+            $tokens = $null
+            $parseErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              $_.FullName, [ref]$tokens, [ref]$parseErrors) | Out-Null
+            foreach ($e in $parseErrors) {
+              $errors += ('{0}:{1}: {2}' -f $_.Name, $e.Extent.StartLineNumber, $e.Message)
+            }
+          }
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Host "::error::$_" }
+            exit 1
+          }
+          Write-Host 'All PowerShell tools parse under Windows PowerShell 5.1.'
 
       - name: Key rules self-test
-        shell: pwsh
+        shell: powershell
         run: .\tools\build-manifest.ps1 -SelfTest
+
+      # The merge is the last place a row can be invented or dropped, and it runs outside
+      # AutoCAD, so its rules (header, ordering, the .ok gate) are testable here.
+      - name: Merge self-test
+        shell: powershell
+        run: .\tools\merge-rows.ps1 -SelfTest
+
+      # Three numbers have to agree or the pipeline silently mixes extraction rules:
+      # the engine's HarvestSchema.Version, the supervisor's $SchemaVersion (it refuses a
+      # verdict written under another schema), and the merge's $SchemaVersion.
+      - name: Schema and path parity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $failures = 0
+
+          function Fail([string] $message) {
+            Write-Host "::error::$message"
+            $script:failures++
+          }
+
+          function Get-Group([string] $path, [string] $pattern) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+            $text = Get-Content -LiteralPath $path -Raw
+            $match = [regex]::Match($text, $pattern)
+            if (-not $match.Success) { return $null }
+            return $match.Groups[1].Value.Trim()
+          }
+
+          $schemaFile = 'AEC_Batch_Data_Haravester.Core\Core\HarvestSchema.cs'
+          $engine = Get-Group $schemaFile 'const\s+int\s+Version\s*=\s*(\d+)'
+          $supervisor = Get-Group 'tools\run-harvest-batch.ps1' '\$SchemaVersion\s*=\s*(\d+)'
+          $merge = Get-Group 'tools\merge-rows.ps1' '\$SchemaVersion\s*=\s*(\d+)'
+
+          if (-not $engine) { Fail "$schemaFile does not declare 'const int Version = <n>'" }
+          if (-not $supervisor) { Fail 'tools\run-harvest-batch.ps1 does not declare $SchemaVersion' }
+          if (-not $merge) { Fail 'tools\merge-rows.ps1 does not declare $SchemaVersion' }
+
+          if ($engine -and $supervisor -and $engine -ne $supervisor) {
+            Fail "schema drift: engine writes $engine, supervisor trusts $supervisor"
+          }
+          if ($engine -and $merge -and $engine -ne $merge) {
+            Fail "schema drift: engine writes $engine, merge assumes $merge"
+          }
+          if ($engine -and $supervisor -and $merge -and $engine -eq $supervisor -and $engine -eq $merge) {
+            Write-Host "schema: engine, supervisor and merge all agree on $engine"
+          }
+
+          $coreVersion = Get-Group 'AEC_Batch_Data_Haravester.Core\AEC_Batch_Data_Haravester.Core.csproj' '<Version>([^<]+)</Version>'
+          $pluginVersion = Get-Group 'AEC_Batch_Data_Haravester\AEC_Batch_Data_Haravester.csproj' '<Version>([^<]+)</Version>'
+          if (-not $coreVersion) { Fail 'the core project does not declare <Version>' }
+          if (-not $pluginVersion) { Fail 'the plug-in project does not declare <Version>' }
+          if ($coreVersion -and $pluginVersion -and $coreVersion -ne $pluginVersion) {
+            Fail "version drift: core $coreVersion, plug-in $pluginVersion"
+          }
+          if ($coreVersion -and $pluginVersion -and $coreVersion -eq $pluginVersion) {
+            Write-Host "assembly version: both projects declare $coreVersion"
+          }
+
+          # The paths tools\test-coverage.ps1 reads. They moved when the AutoCAD-free half
+          # was split out, and a stale path there turns a real assertion into a crash on a
+          # machine that has AutoCAD but no CI run to notice.
+          $required = @(
+            'AEC_Batch_Data_Haravester.Core\Core\HarvestSchema.cs',
+            'AEC_Batch_Data_Haravester.Core\Core\EntityKind.cs',
+            'AEC_Batch_Data_Haravester\Extraction\ExtractorRegistry.cs',
+            'tools\test-coverage.ps1',
+            'tests\golden\summary.csv'
+          )
+          foreach ($path in $required) {
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+              Write-Host "path: $path"
+            } else {
+              Fail "missing file: $path"
+            }
+          }
+
+          if ($failures -gt 0) {
+            Write-Host "[FAIL] $failures parity check(s) failed."
+            exit 1
+          }
+          Write-Host '[OK] schema, version and path parity hold.'
+
+      # The golden baseline is the reference every behaviour change is judged against. A
+      # checkout that rewrote its line endings (or a stray edit) would invalidate it without
+      # touching a line of code, so verify the bytes rather than trusting git.
+      - name: Golden baseline integrity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $goldenDir = 'tests\golden'
+          $summaryPath = Join-Path $goldenDir 'summary.csv'
+          $failures = 0
+
+          function Fail([string] $message) {
+            Write-Host "::error::$message"
+            $script:failures++
+          }
+
+          if (-not (Test-Path -LiteralPath $summaryPath -PathType Leaf)) {
+            Fail "missing $summaryPath"
+            exit 1
+          }
+
+          $summary = @(Import-Csv -LiteralPath $summaryPath)
+          if ($summary.Count -eq 0) { Fail 'summary.csv lists no drawings'; exit 1 }
+
+          $totalEntityRows = 0
+          $totalAttributeRows = 0
+
+          foreach ($drawing in $summary) {
+            $families = @(
+              [pscustomobject]@{
+                Label = 'entity'
+                File  = $drawing.File
+                Bytes = $drawing.Bytes
+                Rows  = $drawing.Rows
+                Hash  = $drawing.Sha256
+              },
+              [pscustomobject]@{
+                Label = 'attribute'
+                File  = $drawing.AttributeFile
+                Bytes = $drawing.AttributeBytes
+                Rows  = $drawing.AttributeRows
+                Hash  = $drawing.AttributeSha256
+              }
+            )
+
+            foreach ($family in $families) {
+              if (-not $family.File) { Fail "$($drawing.Drawing): no $($family.Label) file named in summary.csv"; continue }
+
+              $path = Join-Path $goldenDir $family.File
+              if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+                Fail "missing golden file: $($family.File)"
+                continue
+              }
+
+              $bytes = [System.IO.File]::ReadAllBytes($path)
+
+              if ($bytes.Length -ne [int]$family.Bytes) {
+                Fail "$($family.File): $($bytes.Length) bytes, summary.csv records $($family.Bytes)"
+              }
+
+              $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($hash -ne $family.Hash) {
+                Fail "$($family.File): SHA-256 $hash, summary.csv records $($family.Hash.ToLowerInvariant())"
+              }
+
+              # UTF-8, no BOM: a BOM is three bytes that Excel wants and parsers do not, and
+              # the baseline is captured without one.
+              if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+                Fail "$($family.File): starts with a UTF-8 BOM"
+              }
+
+              # A strict decode rejects invalid UTF-8 that a lenient read would replace.
+              $strict = New-Object System.Text.UTF8Encoding($false, $true)
+              try {
+                $text = $strict.GetString($bytes)
+              } catch {
+                Fail "$($family.File): not valid UTF-8 ($($_.Exception.Message))"
+                continue
+              }
+
+              if ($text.Length -eq 0) { Fail "$($family.File): is empty"; continue }
+              if (-not $text.EndsWith("`r`n")) { Fail "$($family.File): does not end with CRLF" }
+              if ($text -match "(?<!`r)`n") { Fail "$($family.File): contains an LF that is not part of a CRLF pair" }
+
+              $lines = @($text.TrimEnd("`r`n") -split "`r`n")
+              $dataRows = $lines.Count - 1
+              if ($dataRows -ne [int]$family.Rows) {
+                Fail "$($family.File): $dataRows data row(s), summary.csv records $($family.Rows)"
+              }
+
+              if ($family.Label -eq 'entity') { $totalEntityRows += $dataRows }
+              else { $totalAttributeRows += $dataRows }
+            }
+
+            Write-Host ("{0,-22} {1,6} entity rows  {2,5} attribute rows  ok" -f
+              $drawing.Drawing, $drawing.Rows, $drawing.AttributeRows)
+          }
+
+          $summaryBytes = [System.IO.File]::ReadAllBytes($summaryPath)
+          if ($summaryBytes.Length -ge 3 -and $summaryBytes[0] -eq 0xEF -and $summaryBytes[1] -eq 0xBB -and $summaryBytes[2] -eq 0xBF) {
+            Fail 'summary.csv: starts with a UTF-8 BOM'
+          }
+
+          Write-Host ''
+          Write-Host ("golden baseline: {0} drawing(s), {1} entity rows, {2} attribute rows" -f
+            $summary.Count, $totalEntityRows, $totalAttributeRows)
+
+          if ($failures -gt 0) {
+            Write-Host "[FAIL] $failures golden baseline check(s) failed."
+            exit 1
+          }
+          Write-Host '[OK] every golden file matches summary.csv byte-for-byte.'

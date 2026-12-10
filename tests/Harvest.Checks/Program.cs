@@ -6,14 +6,12 @@ using AEC_Batch_Data_Haravester.Reporting;
 namespace Harvest.Checks
 {
     /// <summary>
-    /// Acceptance checks for Phases 1 and 2. Every one of them is a bug that shipped and
-    /// was invisible until it bit: a broken drawing reported as success, a status line that
-    /// could not be parsed, a schema that could drift from its header.
+    /// Acceptance checks for the AutoCAD-free Core contracts: schema, CSV escaping,
+    /// status payloads, key validation, manifest parsing, atomic sinks and reporting.
     ///
-    /// These do not need AutoCAD. Phase 2 put the schema, the escaping and the status
-    /// payload in Core/, Output/ and Reporting/, none of which references an Autodesk type,
-    /// so a plain console process can exercise them - and the fact that this program runs at
-    /// all is evidence for that separation.
+    /// These do not need AutoCAD. The schema, escaping and status payload live in
+    /// <c>AEC_Batch_Data_Haravester.Core</c> with zero Autodesk references, so a plain
+    /// console process can exercise them offline and in CI.
     /// </summary>
     internal static class Program
     {
@@ -27,7 +25,7 @@ namespace Harvest.Checks
                 return SelfTest();
             }
 
-            Console.WriteLine("Harvest.Checks - acceptance for Phases 1-2");
+            Console.WriteLine("Harvest.Checks - core acceptance checks");
             Console.WriteLine();
 
             GuardChecks();
@@ -40,6 +38,7 @@ namespace Harvest.Checks
             BatchSummaryChecks();
             ChunkFileChecks();
             SchemaChecks();
+            SinkAndReporterChecks();
 
             Console.WriteLine();
             Console.WriteLine($"passed: {_passed}   failed: {_failed}");
@@ -210,6 +209,9 @@ namespace Harvest.Checks
                     ?? Expect(!root.GetProperty("unsupported").EnumerateObject().Any(), "object must be empty")
                     ?? Expect(root.GetProperty("unsupportedTotal").GetInt32() == 0, "total must be 0");
             });
+
+            Check("null strings escape to empty without throwing", () =>
+                Expect(StatusJson.Escape(null) == string.Empty, "null should become empty"));
         }
 
         // --------------------------------------------------------------- coverage
@@ -262,6 +264,20 @@ namespace Harvest.Checks
                     ?? Expect(census.ToSortedDictionary()[UnsupportedEntities.UnresolvedClass] == 2,
                         "unresolved bucket");
             });
+
+            Check("unsupported dictionaries are read-only once published", () =>
+            {
+                var census = new UnsupportedEntities();
+                census.Add("HATCH");
+                IReadOnlyDictionary<string, int> dict = census.ToSortedDictionary();
+                var result = new HarvestResult(1, 0, 0, "Inches", 1, new Dictionary<string, int> { ["B"] = 1, ["A"] = 2 });
+
+                Throws<NotSupportedException>(() => ((IDictionary<string, int>)dict).Add("X", 1));
+                Throws<NotSupportedException>(() => ((IDictionary<string, int>)result.Unsupported!).Add("X", 1));
+
+                return Expect(result.Unsupported!.Keys.SequenceEqual(new[] { "A", "B" }),
+                    "result census should be ordinal-sorted");
+            });
         }
 
         // ------------------------------------------------------------- CSV format
@@ -288,6 +304,10 @@ namespace Harvest.Checks
             Check("numbers are invariant with three decimals", () =>
                 Expect(CsvFormatter.Number(null) == string.Empty, "null number")
                 ?? Expect(CsvFormatter.Number(0) == "0.000", "zero")
+                ?? Expect(CsvFormatter.Number(-0.0) == "0.000", "negative zero")
+                ?? Expect(CsvFormatter.Number(double.NaN) == string.Empty, "NaN")
+                ?? Expect(CsvFormatter.Number(double.PositiveInfinity) == string.Empty, "+Inf")
+                ?? Expect(CsvFormatter.Number(double.NegativeInfinity) == string.Empty, "-Inf")
                 ?? Expect(CsvFormatter.Number(1.5) == "1.500", "1.5")
                 ?? Expect(CsvFormatter.Number(-2.25) == "-2.250", "-2.25")
                 ?? Expect(CsvFormatter.Number(1234.5678) == "1234.568", "rounding"));
@@ -298,6 +318,11 @@ namespace Harvest.Checks
                 ?? Expect(CsvFormatter.ExcelGuard("-Layer") == "'-Layer", "minus")
                 ?? Expect(CsvFormatter.ExcelGuard("@handle") == "'@handle", "at")
                 ?? Expect(CsvFormatter.ExcelGuard("\tindent") == "'\tindent", "tab")
+                ?? Expect(CsvFormatter.ExcelGuard(" =1+1") == "' =1+1", "leading space + equals")
+                ?? Expect(CsvFormatter.ExcelGuard("  -SUM(1,1)") == "'  -SUM(1,1)", "leading spaces + minus")
+                ?? Expect(CsvFormatter.ExcelGuard("\v=1+1") == "'\v=1+1", "vertical tab + equals")
+                ?? Expect(CsvFormatter.ExcelGuard("\t@cmd") == "'\t@cmd", "tab + at")
+                ?? Expect(CsvFormatter.ExcelGuard("   ") == "   ", "whitespace-only")
                 ?? Expect(CsvFormatter.ExcelGuard("Layer 0") == "Layer 0", "plain text")
                 ?? Expect(CsvFormatter.ExcelGuard(string.Empty) == string.Empty, "empty"));
         }
@@ -365,6 +390,33 @@ namespace Harvest.Checks
                             HarvestOptions.Utf8BomVariable, previousBom);
                     }
                 });
+            });
+
+            Check("unusable, traversal and reserved keys are rejected centrally", () =>
+            {
+                string[] badKeys =
+                {
+                    "..\\evil",
+                    "a\u0001b",
+                    "CON",
+                    "NUL.txt",
+                    "foo.",
+                    "..",
+                    new string('x', HarvestKey.MaxLength + 1)
+                };
+
+                foreach (string bad in badKeys)
+                {
+                    if (HarvestKey.TryValidate(bad, out _, out _))
+                    {
+                        return "accepted bad key: " + bad;
+                    }
+
+                    Throws<InvalidOperationException>(() => HarvestOptions.FromKey(bad));
+                }
+
+                HarvestOptions trimmed = HarvestOptions.FromKey("  Plan-12345678  ");
+                return Expect(trimmed.Key == "Plan-12345678", "key should be trimmed");
             });
         }
 
@@ -463,6 +515,44 @@ namespace Harvest.Checks
 
                 return Expect(ex.Message.Contains("repeats the key", StringComparison.Ordinal),
                     ex.Message);
+            });
+
+            Check("leading UTF-8 BOM is stripped when Parse is called directly", () =>
+            {
+                var entries = BatchManifest.Parse(new[]
+                {
+                    "\uFEFFK-00000001|C:\\In\\One.dwg"
+                });
+
+                return Expect(entries.Count == 1, "count")
+                    ?? Expect(entries[0].Key == "K-00000001", "key carried BOM: " + entries[0].Key);
+            });
+
+            Check("duplicate drawing paths are rejected even under different keys", () =>
+            {
+                var ex = Throws<FormatException>(() => BatchManifest.Parse(new[]
+                {
+                    "A-00000001|C:\\In\\Plan.dwg",
+                    "B-00000002|c:\\in\\plan.dwg"
+                }));
+
+                return Expect(ex.Message.Contains("repeats the drawing path", StringComparison.Ordinal),
+                    ex.Message);
+            });
+
+            Check("reserved device names and control chars are rejected in manifest keys", () =>
+            {
+                foreach (string bad in new[] { "CON", "NUL.txt", "a\u0001b", ".." })
+                {
+                    var ex = Throws<FormatException>(
+                        () => BatchManifest.Parse(new[] { bad + "|C:\\a.dwg" }));
+                    if (!ex.Message.Contains("unusable key", StringComparison.Ordinal))
+                    {
+                        return "wrong rejection for '" + bad + "': " + ex.Message;
+                    }
+                }
+
+                return null;
             });
         }
 
@@ -578,6 +668,21 @@ namespace Harvest.Checks
                 try
                 {
                     return Expect(HarvestOptions.CurrentMarkerFileName == "_current-abc.txt",
+                        "marker was " + HarvestOptions.CurrentMarkerFileName);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable(HarvestOptions.ChunkIdVariable, null);
+                }
+            });
+
+            Check("long chunk ids are capped so filenames stay short", () =>
+            {
+                Environment.SetEnvironmentVariable(HarvestOptions.ChunkIdVariable, new string('9', 48));
+                try
+                {
+                    return Expect(
+                        HarvestOptions.CurrentMarkerFileName == "_current-" + new string('9', 32) + ".txt",
                         "marker was " + HarvestOptions.CurrentMarkerFileName);
                 }
                 finally
@@ -779,6 +884,178 @@ namespace Harvest.Checks
 
                 return Expect(fields[5] == "1", "true must be 1")
                     ?? Expect(fields[4] == string.Empty, "an empty value stays empty");
+            });
+
+            Check("row formatters flatten raw line breaks across all text columns", () =>
+            {
+                var row = new HarvestRow(
+                    "D.dwg", "Model", "DBText", "Line1\r\nLine2", "", "-L\n1", "1",
+                    0, 0, 0, null, null, "Inches", 1);
+                string entityLine = formatter.Row(row);
+                string[] entityFields = SplitCsv(entityLine);
+
+                var attr = new HarvestAttributeRow("D.dwg", "1", "TAG\r\n2", "Val1\rVal2", IsConstant: false);
+                string attrLine = new AttributeCsvFormatter().Row(attr);
+                string[] attrFields = SplitCsv(attrLine);
+
+                return Expect(entityLine.IndexOfAny(new[] { '\r', '\n' }) < 0, "entity line has raw newline")
+                    ?? Expect(entityFields[3] == "Line1\\nLine2", "flattened Name")
+                    ?? Expect(entityFields[5] == "-L\\n1", "flattened Layer")
+                    ?? Expect(attrLine.IndexOfAny(new[] { '\r', '\n' }) < 0, "attr line has raw newline")
+                    ?? Expect(attrFields[3] == "TAG\\n2", "flattened Tag")
+                    ?? Expect(attrFields[4] == "Val1\\nVal2", "flattened Value");
+            });
+        }
+
+        // --------------------------------------------------- sink and status reporter
+
+        private static void SinkAndReporterChecks()
+        {
+            Section("sink and status files");
+
+            Check("ExcelSafe flows from options through formatter to CsvRowSink and Complete is idempotent", () =>
+            {
+                string tempRoot = Path.Combine(
+                    Path.GetTempPath(), "aec-checks-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                string? previousOut = Environment.GetEnvironmentVariable(HarvestOptions.OutputFolderVariable);
+                string? previousSafe = Environment.GetEnvironmentVariable(HarvestOptions.ExcelSafeVariable);
+
+                try
+                {
+                    string outDir = Path.Combine(tempRoot, "Output");
+                    Environment.SetEnvironmentVariable(HarvestOptions.OutputFolderVariable, outDir);
+                    Environment.SetEnvironmentVariable(HarvestOptions.ExcelSafeVariable, "1");
+
+                    HarvestProcessSettings settings = HarvestOptions.ResolveProcessSettings();
+                    HarvestOptions options = HarvestOptions.FromKey("Plan-12345678", settings);
+
+                    var formatter = new CsvFormatter(settings.ExcelSafe);
+                    var attrFormatter = new AttributeCsvFormatter(settings.ExcelSafe);
+
+                    using (var sink = new CsvRowSink(options, formatter, attrFormatter))
+                    {
+                        sink.Write(new[]
+                        {
+                            new HarvestRow("D.dwg", "Model", "DBText", " =1+1", "", "-Layer", "1",
+                                0, 0, 0, null, null, "Inches", 1)
+                        });
+                        sink.WriteAttributes(new[]
+                        {
+                            new HarvestAttributeRow("D.dwg", "1", "TAG", "  +2", IsConstant: false)
+                        });
+                        sink.Complete();
+                        sink.Complete();
+                    }
+
+                    string[] entityLines = File.ReadAllLines(Path.Combine(options.RowsFolder, options.Key + ".csv"));
+                    string[] attrLines = File.ReadAllLines(Path.Combine(options.RowsFolder, options.Key + ".attributes.csv"));
+                    string[] entityFields = SplitCsv(entityLines[1]);
+                    string[] attrFields = SplitCsv(attrLines[1]);
+
+                    return Expect(entityFields[3] == "' =1+1", "guarded Name in sink: " + entityFields[3])
+                        ?? Expect(entityFields[5] == "'-Layer", "guarded Layer in sink")
+                        ?? Expect(attrFields[4] == "'  +2", "guarded Attr Value in sink");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable(HarvestOptions.OutputFolderVariable, previousOut);
+                    Environment.SetEnvironmentVariable(HarvestOptions.ExcelSafeVariable, previousSafe);
+                    if (Directory.Exists(tempRoot))
+                    {
+                        Directory.Delete(tempRoot, recursive: true);
+                    }
+                }
+            });
+
+            Check("disposing an incomplete sink deletes temp files and leaves no published csv", () =>
+            {
+                string tempRoot = Path.Combine(
+                    Path.GetTempPath(), "aec-checks-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                string? previousOut = Environment.GetEnvironmentVariable(HarvestOptions.OutputFolderVariable);
+
+                try
+                {
+                    Environment.SetEnvironmentVariable(HarvestOptions.OutputFolderVariable, Path.Combine(tempRoot, "Output"));
+                    HarvestOptions options = HarvestOptions.FromKey("Abort-12345678");
+
+                    using (var sink = new CsvRowSink(options, new CsvFormatter(), new AttributeCsvFormatter()))
+                    {
+                        sink.Write(new[]
+                        {
+                            new HarvestRow("D.dwg", "Model", "Line", "", "", "0", "1",
+                                0, 0, 0, 1, null, "Inches", 1)
+                        });
+                    }
+
+                    bool anyPublished = File.Exists(Path.Combine(options.RowsFolder, options.Key + ".csv"))
+                        || File.Exists(Path.Combine(options.RowsFolder, options.Key + ".attributes.csv"));
+                    bool anyTemp = Directory.GetFiles(options.RowsFolder, "*.tmp").Length > 0;
+
+                    return Expect(!anyPublished, "incomplete sink published csv")
+                        ?? Expect(!anyTemp, "incomplete sink left .tmp files");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable(HarvestOptions.OutputFolderVariable, previousOut);
+                    if (Directory.Exists(tempRoot))
+                    {
+                        Directory.Delete(tempRoot, recursive: true);
+                    }
+                }
+            });
+
+            Check("FileStatusReporter writes atomically, cleans stale verdicts on Failure and Clear removes all", () =>
+            {
+                string tempRoot = Path.Combine(
+                    Path.GetTempPath(), "aec-checks-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                string? previousOut = Environment.GetEnvironmentVariable(HarvestOptions.OutputFolderVariable);
+
+                try
+                {
+                    Environment.SetEnvironmentVariable(HarvestOptions.OutputFolderVariable, Path.Combine(tempRoot, "Output"));
+                    HarvestOptions options = HarvestOptions.FromKey("Status-12345678");
+                    var reporter = new FileStatusReporter(options);
+
+                    reporter.Success("D.dwg", "ok", 5, 10, 2, 0, null, "Inches", 1);
+                    string okFile = Path.Combine(options.StatusFolder, options.Key + ".ok");
+                    string rowsFile = Path.Combine(options.StatusFolder, options.Key + ".rows");
+                    string failFile = Path.Combine(options.StatusFolder, options.Key + ".fail");
+                    string errFile = Path.Combine(options.StatusFolder, options.Key + ".error.txt");
+
+                    if (!File.Exists(okFile) || !File.Exists(rowsFile))
+                    {
+                        return "Success did not publish .ok and .rows";
+                    }
+
+                    if (Directory.GetFiles(options.StatusFolder, "*.tmp").Length > 0)
+                    {
+                        return "Success left .tmp files behind";
+                    }
+
+                    reporter.Failure("D.dwg", "boom", "stacktrace", 3);
+                    if (File.Exists(okFile) || File.Exists(rowsFile))
+                    {
+                        return "Failure left stale .ok or .rows";
+                    }
+
+                    if (!File.Exists(failFile) || !File.Exists(errFile))
+                    {
+                        return "Failure did not write .fail and .error.txt";
+                    }
+
+                    reporter.Clear();
+                    bool anyLeft = File.Exists(okFile) || File.Exists(rowsFile)
+                        || File.Exists(failFile) || File.Exists(errFile);
+                    return Expect(!anyLeft, "Clear() left status files behind");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable(HarvestOptions.OutputFolderVariable, previousOut);
+                    if (Directory.Exists(tempRoot))
+                    {
+                        Directory.Delete(tempRoot, recursive: true);
+                    }
+                }
             });
         }
 

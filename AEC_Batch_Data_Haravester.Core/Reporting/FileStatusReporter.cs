@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Globalization;
 using System.IO;
+using System.Text;
 using AEC_Batch_Data_Haravester.Core;
 
 namespace AEC_Batch_Data_Haravester.Reporting
@@ -14,12 +15,20 @@ namespace AEC_Batch_Data_Haravester.Reporting
     ///  3. on failure, the full exception text in &lt;key&gt;.error.txt, because the status
     ///     line must stay short enough to echo.
     /// Never throws: reporting must not mask the real result.
+    ///
+    /// Every write is temp-then-rename. A supervisor or a parallel chunk can read these
+    /// files at any moment, and a reader that catches a half-written file sees a corrupt
+    /// status, which is indistinguishable from a failure.
     /// </summary>
     public sealed class FileStatusReporter : IStatusReporter
     {
         // Markers used on the console. Do not rename casually.
         public const string DoneMarker = "[AEC] DONE";
         public const string FailMarker = "[AEC] FAIL";
+
+        // UTF-8 without BOM: the files are read by scripts, and a BOM would become part of
+        // the first JSON character or the first row count.
+        private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
         private readonly HarvestOptions _options;
 
@@ -68,6 +77,51 @@ namespace AEC_Batch_Data_Haravester.Reporting
                 unitCode: null);
         }
 
+        /// <summary>
+        /// Removes this drawing's four status files, best effort. The batch runner calls it
+        /// before re-harvesting a drawing so a stale <c>.ok</c> from an earlier run cannot
+        /// outlive the attempt that is about to replace it.
+        /// </summary>
+        public void Clear()
+        {
+            try
+            {
+                string stem = _options.Key;
+                string statusFolder = _options.StatusFolder;
+
+                TryDelete(System.IO.Path.Combine(statusFolder, stem + ".ok"));
+                TryDelete(System.IO.Path.Combine(statusFolder, stem + ".fail"));
+                TryDelete(System.IO.Path.Combine(statusFolder, stem + ".rows"));
+                TryDelete(System.IO.Path.Combine(statusFolder, stem + ".error.txt"));
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // Never throws: clearing is housekeeping, not the result.
+            }
+        }
+
+        /// <summary>
+        /// Writes a file by writing a sibling temp and renaming it into place, so a reader
+        /// sees either the previous content or the new content, never a truncated file.
+        /// </summary>
+        internal static void WriteAllTextAtomic(string path, string content)
+        {
+            string directory = System.IO.Path.GetDirectoryName(path) ?? Directory.GetCurrentDirectory();
+            Directory.CreateDirectory(directory);
+
+            string tempPath = path + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+            try
+            {
+                File.WriteAllText(tempPath, content, Utf8NoBom);
+                File.Move(tempPath, path, overwrite: true);
+            }
+            catch
+            {
+                TryDelete(tempPath);
+                throw;
+            }
+        }
+
         private void Publish(
             bool success,
             string drawingName,
@@ -88,43 +142,46 @@ namespace AEC_Batch_Data_Haravester.Reporting
                 string stem = _options.Key;
                 string okPath = System.IO.Path.Combine(_options.StatusFolder, stem + ".ok");
                 string failPath = System.IO.Path.Combine(_options.StatusFolder, stem + ".fail");
-
-                // A re-run must not leave the previous verdict lying next to the new one.
-                TryDelete(success ? failPath : okPath);
+                string rowsPath = System.IO.Path.Combine(_options.StatusFolder, stem + ".rows");
+                string errorPath = System.IO.Path.Combine(_options.StatusFolder, stem + ".error.txt");
 
                 string json = StatusJson.Build(
                     success, drawingName, message, elapsedMs, rows, attributes, skipped,
                     unsupported, unitName, unitCode);
 
-                File.WriteAllText(success ? okPath : failPath, json);
-
-                // Digits only, so the batch runner can echo it without escaping risks.
                 if (success)
                 {
-                    File.WriteAllText(
-                        System.IO.Path.Combine(_options.StatusFolder, stem + ".rows"),
-                        rows.ToString(CultureInfo.InvariantCulture));
-                }
+                    // .rows first, .ok last. The .ok is the promise; it must never exist
+                    // before everything it promises does. The count is written atomically
+                    // for the same reason the verdict is.
+                    WriteAllTextAtomic(rowsPath, rows.ToString(CultureInfo.InvariantCulture));
+                    WriteAllTextAtomic(okPath, json);
 
-                if (!success && !string.IsNullOrEmpty(detail))
-                {
-                    File.WriteAllText(
-                        System.IO.Path.Combine(_options.StatusFolder, stem + ".error.txt"),
-                        detail);
+                    // A re-run must not leave the previous verdict lying next to the new one.
+                    TryDelete(failPath);
+                    TryDelete(errorPath);
                 }
                 else
                 {
-                    TryDelete(System.IO.Path.Combine(_options.StatusFolder, stem + ".error.txt"));
+                    TryDelete(okPath);
+                    TryDelete(rowsPath);
+
+                    if (!string.IsNullOrEmpty(detail))
+                    {
+                        WriteAllTextAtomic(errorPath, detail);
+                    }
+                    else
+                    {
+                        TryDelete(errorPath);
+                    }
+
+                    WriteAllTextAtomic(failPath, json);
                 }
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
-            catch (ArgumentException)
-            {
+                // Never throws: reporting must not mask the real result. A failed report
+                // leaves the drawing unreported, which the supervisor already handles.
             }
         }
 
@@ -153,10 +210,7 @@ namespace AEC_Batch_Data_Haravester.Reporting
                     File.Delete(path);
                 }
             }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
             }
         }

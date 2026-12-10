@@ -16,6 +16,9 @@ namespace AEC_Batch_Data_Haravester.Core
     /// semantics. The supervisor refuses verdicts from another version, so those drawings
     /// are harvested again instead of being trusted.
     ///
+    /// Version 5: circle area, aligned DBText coordinates, evaluated dynamic-block
+    ///            traversal, layer-0 inheritance, MInsertBlock expansion, and plain-text
+    ///            multi-line attributes.
     /// Version 4: area for closed curves and hatches.
     /// Version 3: nested block provenance - Container, Depth and IsXref columns.
     /// Version 2: unsupported-entity census and constant attributes.
@@ -23,7 +26,7 @@ namespace AEC_Batch_Data_Haravester.Core
     /// </summary>
     public static class HarvestSchema
     {
-        public const int Version = 4;
+        public const int Version = 5;
 
         /// <summary>
         /// The assembly's informational version with the source-revision suffix removed:
@@ -44,7 +47,15 @@ namespace AEC_Batch_Data_Haravester.Core
             }
 
             int revision = informational!.IndexOf('+');
-            return revision > 0 ? informational.Substring(0, revision) : informational;
+            if (revision == 0)
+            {
+                // A version that starts with "+" is only a build hash, with nothing before
+                // it. That is not a version, so fall back rather than emitting "".
+                return "0.0.0";
+            }
+
+            string version = revision > 0 ? informational.Substring(0, revision) : informational;
+            return string.IsNullOrWhiteSpace(version) ? "0.0.0" : version.Trim();
         }
     }
 }

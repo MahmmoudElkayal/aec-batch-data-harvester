@@ -78,10 +78,11 @@ rebuilt from the per-drawing files, so it never contains a drawing twice.
 | `AEC_HARVEST_CHUNK` | drawings per Core Console process (default 50) |
 | `AEC_HARVEST_TIMEOUT` | seconds per chunk before the process is killed (default 300) |
 | `AEC_HARVEST_PARALLEL` | chunk processes running at once (default 1, cap 16). Each chunk is a full AutoCAD process |
-| `AEC_HARVEST_EXCEL_SAFE=1` | prefix text starting with `= + - @` or a tab with `'` so Excel does not treat it as a formula. Text columns only; numeric columns are untouched. Off by default because it changes real layer names |
+| `AEC_HARVEST_NESTED=1` | descend into nested block definitions (and resolve xrefs), transforming coordinates and lengths into drawing space and recording `Container`/`Depth`/`IsXref`. Off by default |
+| `AEC_HARVEST_EXCEL_SAFE=1` | prefix text starting with `= + - @` (ignoring leading whitespace) or a leading tab with `'` so Excel does not treat it as a formula. Text columns only; numeric columns are untouched. Off by default because it changes real layer names |
 | `AEC_HARVEST_UTF8_BOM=1` | write a UTF-8 BOM (plugin and merge) so Windows Excel decodes non-ASCII text correctly. Off by default because parsers do not want one |
 
-Both switches are on only for the exact value `1`; `true` is treated as off, so a typo cannot
+These switches are on only for the exact value `1`; `true` is treated as off, so a typo cannot
 silently rewrite output.
 
 The runner auto-detects the newest `Debug`/`Release` build, regenerates the Core Console
@@ -115,7 +116,7 @@ processed / succeeded / failed summary.
 | `IsXref` | `1` when the row is, or is inside, an external reference |
 | `X` `Y` `Z` | insertion point / centre / start point, per type, in drawing coordinates |
 | `Length` | curve length (polyline, line, arc, circle, fallback curves); blank where it has no meaning |
-| `Area` | enclosed area for a closed polyline, closed curve or hatch; blank for open geometry |
+| `Area` | enclosed area for a closed polyline, circle, closed curve or hatch; blank for open geometry |
 | `Unit` `UnitCode` | drawing `INSUNITS`, on every row |
 
 ```csv
@@ -126,9 +127,9 @@ Floor Plan Sample.dwg,Model,Block,DR-36,DR-36,E-F-DOOR,6C,,0,0,2827.000,1911.000
 ```
 
 `Area` is the drawing's square unit (the square of `Unit`). It is filled only where the CAD
-engine defines one: a closed LWPOLYLINE, a closed curve such as a full ellipse or closed
-spline, and a HATCH. An open polyline is a route, not an enclosure, so its cell stays blank
-rather than becoming `0.000`.
+engine defines one: a closed LWPOLYLINE, a circle, a closed curve such as a full ellipse or
+closed spline, and a HATCH. An open polyline is a route, not an enclosure, so its cell stays
+blank rather than becoming `0.000`.
 
 ### Curves and hatches the named extractors do not cover
 
@@ -187,10 +188,12 @@ two characters `\n`, so the row count in the file, the status file and the super
 
 Each drawing also gets `Output\_status\<key>.ok` or `.fail` containing a one-line JSON
 verdict — this is what the runner uses for pass/fail, because Core Console's exit code is not
-reliable. The status key is `Stem-<8 hex of SHA256(relative path)>`, so two `Plan.dwg` files
-in different folders cannot collide. The verdict also carries `schema` and `tool`, and
-`/append` refuses a verdict whose `schema` differs from the engine's: a drawing extracted
-under older rules is re-run, never merged with new rows under a silent assumption.
+reliable. The status key is `Stem-<8 hex of SHA256(lower-cased relative path)>` with
+`Stem` truncated to 40 characters (and a leading `#` prefixed with `_` so it cannot look
+like a manifest comment), so two `Plan.dwg` files in different folders cannot collide. The
+verdict also carries `schema` and `tool`, and `/append` refuses a verdict whose `schema`
+differs from the engine's: a drawing extracted under older rules is re-run, never merged
+with new rows under a silent assumption.
 
 ### Coverage — what was *not* extracted
 
@@ -228,7 +231,7 @@ RunPipeline.bat                         supervisor
    ├─ build-manifest.ps1                key|path, one line per drawing
    ├─ up to AEC_HARVEST_PARALLEL chunk processes at once
    │    └─ for each chunk of AEC_HARVEST_CHUNK drawings
-   │         └─ accoreconsole.exe /i <first> /s <generated .scr> /readonly
+   │         └─ accoreconsole.exe /s <generated .scr> /l en-US  (stdin closed immediately; side DBs opened read-only)
    │              └─ HarvestBatch     (one process, many side databases)
    │                   ├─ read the chunk manifest
    │                   ├─ for each drawing: open as a side database
@@ -268,9 +271,11 @@ These were found by testing, not by reading the docs:
    Hence the status files.
 3. **`SECURELOAD` blocks `NETLOAD`** from any folder not in `TRUSTEDPATHS`. Set `SECURELOAD 0`
    in the script for development; for production put the DLL in a trusted path instead.
-4. **`/readonly`** — batch harvesting should never be able to modify a source drawing.
+4. **Read-only guarantee** — manual single-drawing Core Console runs use `/readonly`, and the
+   batch engine opens every side database with `FileShare.Read`, `CloseInput(true)`, and
+   read-only transactions (`OpenMode.ForRead` everywhere).
 5. **Never reference `AcMgd.dll`** in code that must run in Core Console, and always set
-   `Copy Local = false` on `accoremgd` / `acdbmgd` / `acmgd` or AutoCAD crashes on load.
+   `Copy Local = false` on `accoremgd` / `acdbmgd` or AutoCAD crashes on load.
 6. **A side-database drawing has no `Document`.** Layout enumeration goes through the
    `BlockTable` (`IsLayout`), not `LayoutManager`, which is why paper space works in a batch.
 7. **One bad drawing must be one `.fail`.** The engine catches per drawing; the supervisor
@@ -320,22 +325,24 @@ execution-host constraints.
 ## Tests
 
 ```powershell
-dotnet build AEC_Batch_Data_Haravester.slnx
-tests\Harvest.Checks\bin\Debug\net10.0\Harvest.Checks.exe
+# AutoCAD-free core checks (also runs in CI):
+dotnet build tests\Harvest.Checks\Harvest.Checks.csproj -c Release --nologo
+tests\Harvest.Checks\bin\Release\net10.0\Harvest.Checks.exe
+tests\Harvest.Checks\bin\Release\net10.0\Harvest.Checks.exe --self-test
 
-powershell -File tools\test-batch-engine.ps1      # throughput, isolation, resume, timeout
+# Full solution build + AutoCAD Core Console end-to-end suites (requires AutoCAD 2026):
+dotnet build AEC_Batch_Data_Haravester.slnx -c Release --nologo
+powershell -File tools\test-batch-engine.ps1      # throughput, isolation, resume, timeout, parallel
 powershell -File tools\test-batch-integrity.ps1   # determinism, keys, .ok merge gate
 powershell -File tools\test-failure-paths.ps1     # unreadable DWG, unwritable output, recovery
-powershell -File tools\test-coverage.ps1          # census, attributes, join, paper space
+powershell -File tools\test-coverage.ps1          # census, attributes, join, paper space, nesting, area
 powershell -File tools\capture-golden.ps1 -SkipRun -Check
 ```
 
-The first two commands are also what CI runs. The workflow builds only
-`tests/Harvest.Checks`, never the solution, because the plug-in needs AutoCAD's managed
-assemblies; the checks reference `AEC_Batch_Data_Haravester.Core` alone, so a hosted
-`windows-latest` runner can prove the schema, the status contract and the CSV escaping
-without AutoCAD installed. CI additionally parses every PowerShell tool and runs the
-manifest key self-test.
+The Core checks build and run without AutoCAD. CI runs `Harvest.Checks` (plus `--self-test`),
+parses every PowerShell tool under both PowerShell 7 and Windows PowerShell 5.1, runs the
+manifest and merge self-tests, enforces schema/version/path parity, and verifies every
+golden baseline file byte-for-byte against `tests/golden/summary.csv`.
 
 ## Roadmap
 

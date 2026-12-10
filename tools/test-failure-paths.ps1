@@ -5,7 +5,7 @@
 #
 # Three modes, each expected to be detected by RunPipeline.bat rather than by a human
 # reading a log:
-#   1. a DWG that cannot be opened  -> no status file, FAIL, exit 2
+#   1. a DWG that cannot be opened  -> .fail naming the drawing, exit 2
 #   2. an output CSV that cannot be written -> .fail + stack trace, exit 2
 #   3. a clean run afterwards -> .ok for every drawing, exit 0
 #
@@ -112,8 +112,10 @@ try {
     $truncatedRows = @(Get-ChildItem $rowsDir -Filter 'ZZ Truncated-*.csv' -File -ErrorAction SilentlyContinue)
     Check ($truncatedRows.Count -eq 0) 'it published no row file'
 
-    $goodDone = @(Get-ChildItem $statusDir -Filter *.ok -File -ErrorAction SilentlyContinue)
-    Check ($goodDone.Count -eq 3) "the three good drawings still completed (found $($goodDone.Count))"
+    $expectedGood = @(Get-ChildItem -LiteralPath $inputDir -Filter '*.dwg' -File |
+        Where-Object { $_.Name -ne 'ZZ Truncated.dwg' }).Count
+    $goodDone = @(Get-ChildItem -LiteralPath $statusDir -Filter '*.ok' -File -ErrorAction SilentlyContinue)
+    Check ($goodDone.Count -eq $expectedGood) "all $expectedGood good drawings still completed (found $($goodDone.Count))"
 }
 finally {
     Remove-Item $broken -Force -ErrorAction SilentlyContinue

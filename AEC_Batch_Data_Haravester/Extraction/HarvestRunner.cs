@@ -44,8 +44,8 @@ namespace AEC_Batch_Data_Haravester.Extraction
 
                 options = HarvestOptions.FromEnvironment();
                 var reporter = new FileStatusReporter(options);
-                var formatter = new CsvFormatter();
-                var attributeFormatter = new AttributeCsvFormatter();
+                var formatter = new CsvFormatter(options.ExcelSafe);
+                var attributeFormatter = new AttributeCsvFormatter(options.ExcelSafe);
 
                 using var sink = new CsvRowSink(options, formatter, attributeFormatter);
 

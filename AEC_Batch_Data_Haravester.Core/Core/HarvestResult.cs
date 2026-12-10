@@ -1,4 +1,6 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
 
 namespace AEC_Batch_Data_Haravester.Core
 {
@@ -12,16 +14,40 @@ namespace AEC_Batch_Data_Haravester.Core
     ///
     /// <see cref="Unsupported"/> is the honesty counter: by class, what the drawing
     /// contained and the registry did not cover. It is data, not a warning, so it travels
-    /// with the result instead of being written to a log nobody reads.
+    /// with the result instead of being written to a log nobody reads. It is exposed as a
+    /// read-only, ordinal-sorted dictionary so a consumer cannot mutate a finished result
+    /// and so two runs that saw the same classes report them in the same order.
     /// </summary>
-    public sealed record HarvestResult(
-        int RowsWritten,
-        int AttributesWritten,
-        int Skipped,
-        string Unit = "",
-        int UnitCode = 0,
-        IReadOnlyDictionary<string, int>? Unsupported = null)
+    public sealed record HarvestResult
     {
+        public HarvestResult(
+            int rowsWritten,
+            int attributesWritten,
+            int skipped,
+            string unit = "",
+            int unitCode = 0,
+            IReadOnlyDictionary<string, int>? unsupported = null)
+        {
+            RowsWritten = rowsWritten;
+            AttributesWritten = attributesWritten;
+            Skipped = skipped;
+            Unit = unit ?? string.Empty;
+            UnitCode = unitCode;
+            Unsupported = Freeze(unsupported);
+        }
+
+        public int RowsWritten { get; }
+
+        public int AttributesWritten { get; }
+
+        public int Skipped { get; }
+
+        public string Unit { get; }
+
+        public int UnitCode { get; }
+
+        public IReadOnlyDictionary<string, int>? Unsupported { get; }
+
         public int UnsupportedTotal
         {
             get
@@ -39,6 +65,32 @@ namespace AEC_Batch_Data_Haravester.Core
 
                 return total;
             }
+        }
+
+        /// <summary>
+        /// A read-only copy in ordinal order, even if a caller handed us a mutable
+        /// dictionary whose order came from insertion.
+        /// </summary>
+        private static IReadOnlyDictionary<string, int>? Freeze(
+            IReadOnlyDictionary<string, int>? unsupported)
+        {
+            if (unsupported is null)
+            {
+                return null;
+            }
+
+            if (unsupported is ReadOnlyDictionary<string, int>)
+            {
+                return unsupported;
+            }
+
+            var sorted = new SortedDictionary<string, int>(StringComparer.Ordinal);
+            foreach (KeyValuePair<string, int> pair in unsupported)
+            {
+                sorted[pair.Key] = pair.Value;
+            }
+
+            return new ReadOnlyDictionary<string, int>(sorted);
         }
     }
 }

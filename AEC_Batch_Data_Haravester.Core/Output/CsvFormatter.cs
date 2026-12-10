@@ -2,6 +2,7 @@
 using System.Buffers;
 using System.Globalization;
 using System.Linq;
+using System.Text;
 using AEC_Batch_Data_Haravester.Core;
 
 namespace AEC_Batch_Data_Haravester.Output
@@ -61,7 +62,21 @@ namespace AEC_Batch_Data_Haravester.Output
 
         public string Row(HarvestRow row)
         {
-            return string.Join(",", Columns.Select(c => Cell(c.Get(row), c.Text)));
+            // One pass, one builder. Enumerable.Select plus string.Join allocated an
+            // iterator, a string per cell and an array per row; on a large drawing that is
+            // millions of short-lived objects for no extra clarity.
+            var sb = new StringBuilder(256);
+            for (int i = 0; i < Columns.Length; i++)
+            {
+                if (i > 0)
+                {
+                    sb.Append(',');
+                }
+
+                sb.Append(Cell(Columns[i].Get(row), Columns[i].Text));
+            }
+
+            return sb.ToString();
         }
 
         /// <summary>Column names, for tests and documentation.</summary>
@@ -72,9 +87,77 @@ namespace AEC_Batch_Data_Haravester.Output
 
         internal static string Number(double? value)
         {
-            return value.HasValue
-                ? value.Value.ToString(NumericFormat, CultureInfo.InvariantCulture)
-                : string.Empty;
+            if (!value.HasValue)
+            {
+                return string.Empty;
+            }
+
+            double v = value.Value;
+
+            // NaN and the infinities have no CSV representation a reader can use, and
+            // "NaN"/"Infinity" in a numeric column would poison downstream arithmetic.
+            if (!double.IsFinite(v))
+            {
+                return string.Empty;
+            }
+
+            // -0.0 otherwise formats as "-0.000", which looks like a measurement when it
+            // is really zero.
+            if (v == 0.0)
+            {
+                v = 0.0;
+            }
+
+            return v.ToString(NumericFormat, CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>
+        /// Makes a value safe for a single CSV record by writing line breaks as the two
+        /// literal characters <c>\n</c>.
+        ///
+        /// Multi-line attribute values and DBText strings are legal in a drawing and would
+        /// otherwise put a raw newline inside a field. Quoting handles that correctly by
+        /// RFC 4180, but every consumer of these files - including the supervisor's
+        /// row-count check - then has to parse CSV to count rows. Flattening keeps one
+        /// record per line, and keeps <see cref="Escape"/> itself a pure RFC 4180
+        /// implementation.
+        /// </summary>
+        internal static string Flatten(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return value;
+            }
+
+            if (value.AsSpan().IndexOfAny('\r', '\n') < 0)
+            {
+                return value;
+            }
+
+            var sb = new StringBuilder(value.Length + 8);
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                if (c == '\r')
+                {
+                    if (i + 1 < value.Length && value[i + 1] == '\n')
+                    {
+                        i++;
+                    }
+
+                    sb.Append('\\').Append('n');
+                }
+                else if (c == '\n')
+                {
+                    sb.Append('\\').Append('n');
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+
+            return sb.ToString();
         }
 
         /// <summary>Minimal RFC 4180 quoting for values that contain , or " or a newline.</summary>
@@ -92,9 +175,10 @@ namespace AEC_Batch_Data_Haravester.Output
         }
 
         /// <summary>
-        /// Excel interprets a leading = + - @ or tab as the start of a formula. Prefixing
-        /// an apostrophe forces text. Off by default: "+", "-" and "@" are legal leading
-        /// characters of a layer name, so this changes real data when it fires.
+        /// Excel interprets a leading = + - @ or tab as the start of a formula, and it
+        /// ignores leading whitespace when it decides - so "  =1+1" is a formula too.
+        /// Prefixing an apostrophe forces text. Off by default: "+", "-" and "@" are legal
+        /// leading characters of a layer name, so this changes real data when it fires.
         /// </summary>
         internal static string ExcelGuard(string value)
         {
@@ -103,8 +187,26 @@ namespace AEC_Batch_Data_Haravester.Output
                 return value;
             }
 
-            char first = value[0];
-            if (first == '=' || first == '+' || first == '-' || first == '@' || first == '\t')
+            // A leading tab is itself the risky character: Excel drops it and reads what
+            // follows as a formula, and it would also break the field's alignment.
+            if (value[0] == '\t')
+            {
+                return "'" + value;
+            }
+
+            int firstNonWhitespace = 0;
+            while (firstNonWhitespace < value.Length && char.IsWhiteSpace(value[firstNonWhitespace]))
+            {
+                firstNonWhitespace++;
+            }
+
+            if (firstNonWhitespace == value.Length)
+            {
+                return value;
+            }
+
+            char first = value[firstNonWhitespace];
+            if (first == '=' || first == '+' || first == '-' || first == '@')
             {
                 return "'" + value;
             }
@@ -119,7 +221,10 @@ namespace AEC_Batch_Data_Haravester.Output
                 return value;
             }
 
-            return Escape(_excelSafe ? ExcelGuard(value) : value);
+            // Flatten before guarding so a value whose newline was hiding the first
+            // character is guarded on the character a reader will actually see first.
+            string flattened = Flatten(value);
+            return Escape(_excelSafe ? ExcelGuard(flattened) : flattened);
         }
     }
 }

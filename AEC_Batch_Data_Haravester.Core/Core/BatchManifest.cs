@@ -15,12 +15,13 @@ namespace AEC_Batch_Data_Haravester.Core
     /// disagree about the format, and guessing would produce a status file under a name the
     /// supervisor will never look for - a silent failure, which is the one thing this
     /// pipeline must not do.
+    ///
+    /// Two lines may not name the same drawing either. Two keys for one file would harvest
+    /// it twice under two names, and the merged CSV would contain duplicate rows that no
+    /// count reconciles.
     /// </summary>
     public static class BatchManifest
     {
-        private static readonly char[] IllegalKeyCharacters =
-            { '/', '\\', ':', '*', '?', '"', '<', '>', '|' };
-
         public static IReadOnlyList<BatchEntry> ReadFile(string manifestPath)
         {
             string[] lines = File.ReadAllLines(manifestPath);
@@ -30,14 +31,21 @@ namespace AEC_Batch_Data_Haravester.Core
         public static IReadOnlyList<BatchEntry> Parse(IEnumerable<string> lines)
         {
             var entries = new List<BatchEntry>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int lineNumber = 0;
 
             foreach (string raw in lines)
             {
                 lineNumber++;
 
-                string line = raw.Trim();
+                // Strip a UTF-8 BOM if Parse is called directly with lines read by someone
+                // other than ReadFile (File.ReadAllLines already removes it). Without this
+                // the first key would carry an invisible character and never match.
+                string withoutBom =
+                    raw.Length > 0 && raw[0] == '\uFEFF' ? raw.Substring(1) : raw;
+
+                string line = withoutBom.Trim();
                 if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal))
                 {
                     continue;
@@ -53,24 +61,52 @@ namespace AEC_Batch_Data_Haravester.Core
                 string key = line.Substring(0, separator).Trim();
                 string path = line.Substring(separator + 1).Trim();
 
-                if (key.Length == 0 || key.IndexOfAny(IllegalKeyCharacters) >= 0)
+                if (!HarvestKey.TryValidate(key, out string normalizedKey, out string? error))
                 {
                     // The key becomes a file name; anything else would put status files
                     // somewhere nobody looks.
                     throw new FormatException(
-                        "manifest line " + lineNumber + " has an unusable key: " + key);
+                        "manifest line " + lineNumber + " has an unusable key: " + key
+                        + " (" + error + ")");
                 }
 
-                if (!seen.Add(key))
+                if (!seenKeys.Add(normalizedKey))
                 {
                     throw new FormatException(
-                        "manifest line " + lineNumber + " repeats the key: " + key);
+                        "manifest line " + lineNumber + " repeats the key: " + normalizedKey);
                 }
 
-                entries.Add(new BatchEntry(key, path));
+                if (!seenPaths.Add(NormalizeListingPath(path)))
+                {
+                    throw new FormatException(
+                        "manifest line " + lineNumber + " repeats the drawing path: " + path);
+                }
+
+                entries.Add(new BatchEntry(normalizedKey, path));
             }
 
             return entries;
+        }
+
+        /// <summary>
+        /// A full path for comparison, or the raw text when the platform cannot make one.
+        /// The fallback keeps this a duplicate check rather than a path validator: an
+        /// unusable path must fail later, where opening it produces a reportable error.
+        /// </summary>
+        private static string NormalizeListingPath(string path)
+        {
+            try
+            {
+                return Path.GetFullPath(path);
+            }
+            catch (Exception ex) when (
+                ex is ArgumentException
+                || ex is NotSupportedException
+                || ex is PathTooLongException
+                || ex is System.Security.SecurityException)
+            {
+                return path;
+            }
         }
     }
 }

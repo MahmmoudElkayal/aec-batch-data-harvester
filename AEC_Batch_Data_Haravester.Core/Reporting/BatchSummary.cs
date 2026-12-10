@@ -1,9 +1,57 @@
 ﻿using System;
 using System.Globalization;
 using System.IO;
+using System.Text;
 
 namespace AEC_Batch_Data_Haravester.Reporting
 {
+    /// <summary>
+    /// One temp-then-rename implementation for the small fixed-name files a supervisor
+    /// reads while chunks are still writing them.
+    /// </summary>
+    internal static class AtomicTextFile
+    {
+        // UTF-8 without BOM: these files are read by scripts, and a BOM would become part
+        // of the first character of a key or a JSON document.
+        private static readonly Encoding Utf8NoBom =
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+        internal static void Write(string path, string content)
+        {
+            string? directory = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            string tempPath = path + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+            try
+            {
+                File.WriteAllText(tempPath, content, Utf8NoBom);
+                File.Move(tempPath, path, overwrite: true);
+            }
+            catch
+            {
+                TryDelete(tempPath);
+                throw;
+            }
+        }
+
+        private static void TryDelete(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+            }
+        }
+    }
+
     /// <summary>
     /// A fixed-name file naming the drawing the engine is working on right now.
     ///
@@ -28,14 +76,14 @@ namespace AEC_Batch_Data_Haravester.Reporting
         {
             try
             {
-                Directory.CreateDirectory(System.IO.Path.GetDirectoryName(_path)!);
-                File.WriteAllText(_path, key);
+                // Atomic: a killed process must leave the previous key or the new key,
+                // never a truncated name that blames a drawing that does not exist.
+                AtomicTextFile.Write(_path, key);
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-            }
-            catch (UnauthorizedAccessException)
-            {
+                // Includes ArgumentException, NotSupportedException and
+                // SecurityException, which the old IOException-only catch missed.
             }
         }
 
@@ -48,10 +96,7 @@ namespace AEC_Batch_Data_Haravester.Reporting
                     File.Delete(_path);
                 }
             }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
             }
         }
@@ -59,7 +104,7 @@ namespace AEC_Batch_Data_Haravester.Reporting
 
     /// <summary>
     /// The engine's own account of a chunk, in one line. Pure string work so the numbers
-    /// the Phase 4 acceptance gate reads can be checked without a CAD host.
+    /// the acceptance gate reads can be checked without a CAD host.
     /// </summary>
     public static class BatchSummaryJson
     {
@@ -74,6 +119,21 @@ namespace AEC_Batch_Data_Haravester.Reporting
                 + ",\"engineMs\":" + engineMs.ToString(CultureInfo.InvariantCulture)
                 + ",\"perDrawingMs\":" + perDrawing.ToString("0.0", CultureInfo.InvariantCulture)
                 + "}";
+        }
+
+        /// <summary>
+        /// Publishes the chunk summary atomically, best effort. A supervisor reading the
+        /// status folder while a chunk finishes must not see a truncated document.
+        /// </summary>
+        public static void WriteAtomic(string path, string json)
+        {
+            try
+            {
+                AtomicTextFile.Write(path, json);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+            }
         }
     }
 }

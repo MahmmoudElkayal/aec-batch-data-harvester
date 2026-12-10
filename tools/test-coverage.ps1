@@ -42,13 +42,15 @@ $console   = 'C:\Program Files\Autodesk\AutoCAD 2026\accoreconsole.exe'
 
 $script:failures = 0
 
-# The supervisor refuses .ok files written under another schema, so its literal and the
-# engine's constant must agree. Both are read from source rather than restated here: a
-# stale copy in this script would happily certify a drift it caused.
-$schemaSource = [System.IO.File]::ReadAllText((Join-Path $Root 'AEC_Batch_Data_Haravester\Core\HarvestSchema.cs'))
+# The supervisor and merge refuse .ok files written under another schema, so their literals
+# and the engine's constant must agree. All three are read from source rather than restated
+# here: a stale copy in this script would happily certify a drift it caused.
+$schemaSource = [System.IO.File]::ReadAllText((Join-Path $Root 'AEC_Batch_Data_Haravester.Core\Core\HarvestSchema.cs'))
 $SchemaVersion = [int][regex]::Match($schemaSource, 'const\s+int\s+Version\s*=\s*(\d+)').Groups[1].Value
 $supervisorSource = [System.IO.File]::ReadAllText((Join-Path $Root 'tools\run-harvest-batch.ps1'))
 $supervisorVersion = [int][regex]::Match($supervisorSource, '\$SchemaVersion\s*=\s*(\d+)').Groups[1].Value
+$mergeSource = [System.IO.File]::ReadAllText((Join-Path $Root 'tools\merge-rows.ps1'))
+$mergeVersion = [int][regex]::Match($mergeSource, '\$SchemaVersion\s*=\s*(\d+)').Groups[1].Value
 
 function Check([bool] $condition, [string] $what) {
     if ($condition) {
@@ -240,15 +242,22 @@ try {
                 '(entmake (list (cons 0 "CIRCLE") (cons 100 "AcDbEntity") (cons 100 "AcDbCircle") (cons 8 "0") (cons 10 (list 5.0 5.0 0.0)) (cons 40 2.0)))',
                 '(entmake (list (cons 0 "ENDBLK")))',
                 '(entmake (list (cons 0 "INSERT") (cons 8 "0") (cons 2 "NESTEDPROBE") (cons 10 (list 100.0 100.0 0.0)) (cons 41 2.0) (cons 42 2.0) (cons 43 2.0)))',
-                ('(command "_.-XREF" "_A" "' + ($xrefSource -replace '\\', '/') + '" (list 200.0 200.0 0.0) 1.0 1.0 0.0)'),
+                '(entmake (list (cons 0 "BLOCK") (cons 2 "NONUNIFORMPROBE") (cons 70 0) (cons 10 (list 0.0 0.0 0.0))))',
+                '(entmake (list (cons 0 "LINE") (cons 100 "AcDbEntity") (cons 100 "AcDbLine") (cons 8 "0") (cons 10 (list 0.0 0.0 0.0)) (cons 11 (list 0.0 10.0 0.0))))',
+                '(entmake (list (cons 0 "LWPOLYLINE") (cons 100 "AcDbEntity") (cons 100 "AcDbPolyline") (cons 8 "0") (cons 90 2) (cons 70 0) (cons 10 (list 1.0 0.0)) (cons 10 (list 1.0 10.0))))',
+                '(entmake (list (cons 0 "CIRCLE") (cons 100 "AcDbEntity") (cons 100 "AcDbCircle") (cons 8 "0") (cons 10 (list 5.0 0.0 0.0)) (cons 40 5.0)))',
+                '(entmake (list (cons 0 "ENDBLK")))',
                 '(command "_.-LAYER" "_M" "AREAPROBE" "")',
                 '(setvar "CLAYER" "AREAPROBE")',
+                '(entmake (list (cons 0 "INSERT") (cons 8 "AREAPROBE") (cons 2 "NONUNIFORMPROBE") (cons 10 (list 400.0 100.0 0.0)) (cons 41 2.0) (cons 42 1.0) (cons 43 1.0)))',
+                ('(command "_.-XREF" "_A" "' + ($xrefSource -replace '\\', '/') + '" (list 200.0 200.0 0.0) 1.0 1.0 0.0)'),
                 '(entmake (list (cons 0 "ELLIPSE") (cons 100 "AcDbEntity") (cons 100 "AcDbEllipse") (cons 8 "AREAPROBE") (cons 10 (list 300.0 100.0 0.0)) (cons 11 (list 10.0 0.0 0.0)) (cons 40 0.5) (cons 41 0.0) (cons 42 (* 2.0 pi))))',
                 '(entmake (list (cons 0 "LWPOLYLINE") (cons 100 "AcDbEntity") (cons 100 "AcDbPolyline") (cons 8 "AREAPROBE") (cons 90 4) (cons 70 1) (cons 10 (list 300.0 300.0)) (cons 10 (list 310.0 300.0)) (cons 10 (list 310.0 310.0)) (cons 10 (list 300.0 310.0))))',
                 '(setq areaprobe (entlast))',
                 '(command "_.-HATCH" "_S" areaprobe "" "")',
                 '(setvar "CTAB" "Layout1")',
                 '(entmake (list (cons 0 "TEXT") (cons 8 "0") (cons 10 (list 5.0 5.0 0.0)) (cons 40 0.25) (cons 1 "PAPER-SPACE-PROBE") (cons 410 (getvar "CTAB"))))',
+                '(entmake (list (cons 0 "TEXT") (cons 8 "0") (cons 10 (list 15.0 5.0 0.0)) (cons 40 0.25) (cons 1 "=1+1") (cons 410 (getvar "CTAB"))))',
                 '(entmake (list (cons 0 "3DFACE") (cons 100 "AcDbEntity") (cons 100 "AcDbFace") (cons 8 "0") (cons 10 (list 0.0 0.0 0.0)) (cons 11 (list 1.0 0.0 0.0)) (cons 12 (list 1.0 1.0 0.0)) (cons 13 (list 0.0 1.0 0.0)) (cons 410 (getvar "CTAB"))))',
                 '(entmake (list (cons 0 "BLOCK") (cons 2 "CONSTPROBE") (cons 70 0) (cons 10 (list 0.0 0.0 0.0))))',
                 '(entmake (list (cons 0 "ATTDEF") (cons 8 "0") (cons 10 (list 0.0 0.0 0.0)) (cons 40 0.25) (cons 1 "CONST-VALUE") (cons 2 "CTAG") (cons 3 "constant probe") (cons 70 2)))',
@@ -435,7 +444,71 @@ try {
                     [ref]$circumference)
                 Check ([Math]::Abs($circumference - 25.133) -lt 0.002) `
                     ("the circle circumference is scaled ({0})" -f $nestedCircle.Length)
+                $circleArea = 0.0
+                [void][double]::TryParse(
+                    $nestedCircle.Area,
+                    [System.Globalization.NumberStyles]::Float,
+                    [System.Globalization.CultureInfo]::InvariantCulture,
+                    [ref]$circleArea)
+                Check ([Math]::Abs($circleArea - 50.265) -lt 0.01) `
+                    ("the circle area is scaled pi*4^2 ({0})" -f $nestedCircle.Area)
             }
+
+            # Non-uniform scale (X=2, Y=1) and layer-0 inheritance from AREAPROBE insertion
+            $nonUniformParent = @($fixtureRows |
+                Where-Object { $_.EntityType -eq 'Block' -and $_.Name -eq 'NONUNIFORMPROBE' })
+            Check ($nonUniformParent.Count -eq 1) `
+                ("the non-uniform probe block is placed once (found {0})" -f $nonUniformParent.Count)
+
+            $nonUniformPrefix = if ($nonUniformParent.Count -eq 1) {
+                'NONUNIFORMPROBE@' + $nonUniformParent[0].Handle
+            } else { '' }
+
+            $nuLine = @($nestedRows | Where-Object {
+                $nonUniformPrefix -and $_.Container -eq $nonUniformPrefix -and $_.EntityType -eq 'Line' })
+            $nuPoly = @($nestedRows | Where-Object {
+                $nonUniformPrefix -and $_.Container -eq $nonUniformPrefix -and $_.EntityType -eq 'Polyline' })
+            $nuCircle = @($nestedRows | Where-Object {
+                $nonUniformPrefix -and $_.Container -eq $nonUniformPrefix -and $_.EntityType -eq 'Circle' })
+
+            Check ($nuLine.Count -eq 1 -and $nuLine[0].Layer -eq 'AREAPROBE' -and $nuLine[0].Length -eq '10.000') `
+                "non-uniform nested vertical line inherits AREAPROBE layer and keeps true length 10.000"
+            Check ($nuPoly.Count -eq 1 -and $nuPoly[0].Layer -eq 'AREAPROBE' -and $nuPoly[0].Length -eq '10.000') `
+                "non-uniform nested vertical polyline inherits AREAPROBE layer and keeps true length 10.000"
+
+            if ($nuCircle.Count -eq 1) {
+                $nuCircLen = 0.0
+                $nuCircArea = 0.0
+                [void][double]::TryParse($nuCircle[0].Length, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$nuCircLen)
+                [void][double]::TryParse($nuCircle[0].Area, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$nuCircArea)
+                Check ([Math]::Abs($nuCircLen - 48.442) -lt 0.05) `
+                    ("non-uniform circle (r=5, X=2, Y=1) measures true ellipse perimeter ~48.442 (got {0})" -f $nuCircle[0].Length)
+                Check ([Math]::Abs($nuCircArea - 157.080) -lt 0.02) `
+                    ("non-uniform circle area scales as pi*10*5 ~157.080 (got {0})" -f $nuCircle[0].Area)
+            } else {
+                Check $false "non-uniform nested circle was harvested (found $($nuCircle.Count))"
+            }
+
+            # Verify AEC_HARVEST_EXCEL_SAFE=1 flows end-to-end into the produced CSV
+            Remove-Item -LiteralPath (Join-Path $probeOutput '_rows') -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path $probeOutput '_status') -Recurse -Force -ErrorAction SilentlyContinue
+            $prevExcelSafe = $env:AEC_HARVEST_EXCEL_SAFE
+            $env:AEC_HARVEST_EXCEL_SAFE = '1'
+            try {
+                & powershell -NoProfile -ExecutionPolicy Bypass -File `
+                    (Join-Path $Root 'tools\run-harvest-batch.ps1') `
+                    -Root $scratch -Manifest $manifest -Script $probeScript `
+                    -Console $console 2>&1 | Out-Null
+                $safeCode = $LASTEXITCODE
+            }
+            finally {
+                if ($null -eq $prevExcelSafe) { Remove-Item Env:AEC_HARVEST_EXCEL_SAFE -ErrorAction SilentlyContinue }
+                else { $env:AEC_HARVEST_EXCEL_SAFE = $prevExcelSafe }
+            }
+            Check ($safeCode -eq 0) "excel-safe fixture harvest exits 0 (was $safeCode)"
+            $guardedRows = if (Test-Path -LiteralPath $probeRows) { @(Import-Csv -LiteralPath $probeRows) } else { @() }
+            $guardedText = @($guardedRows | Where-Object { $_.Space -eq 'Paper' -and $_.EntityType -eq 'DBText' -and $_.Name -eq "'=1+1" })
+            Check ($guardedText.Count -eq 1) "AEC_HARVEST_EXCEL_SAFE=1 prefixes '=1+1' in Paper DBText"
 
             # ---------------------------------------------- 4c xref traversal
             # The external drawing's line is not in this database until the xrefs are
@@ -524,7 +597,7 @@ try {
     Write-Host '[5] adding an entity type is one class plus one registration line'
 
     $kindSource = [System.IO.File]::ReadAllText(
-        (Join-Path $Root 'AEC_Batch_Data_Haravester\Core\EntityKind.cs'))
+        (Join-Path $Root 'AEC_Batch_Data_Haravester.Core\Core\EntityKind.cs'))
     $enumBody = [regex]::Match($kindSource, 'enum\s+EntityKind\s*\{([^}]*)\}').Groups[1].Value
     $kinds = @([regex]::Matches($enumBody, '(?m)^\s*([A-Za-z][A-Za-z0-9_]*)\s*,?\s*$') |
         ForEach-Object { $_.Groups[1].Value } |
@@ -559,6 +632,8 @@ try {
 
     Check ($SchemaVersion -eq $supervisorVersion) `
         ("the supervisor trusts schema {0} and the engine writes {1}" -f $supervisorVersion, $SchemaVersion)
+    Check ($SchemaVersion -eq $mergeVersion) `
+        ("the merge trusts schema {0} and the engine writes {1}" -f $mergeVersion, $SchemaVersion)
 }
 finally {
     Remove-Item Env:AEC_HARVEST_OUTPUT -ErrorAction SilentlyContinue
@@ -571,5 +646,5 @@ if ($script:failures -gt 0) {
     exit 1
 }
 
-Write-Host '[OK] Every Phase 5 property held.' -ForegroundColor Green
+Write-Host '[OK] Every coverage and schema property held.' -ForegroundColor Green
 exit 0

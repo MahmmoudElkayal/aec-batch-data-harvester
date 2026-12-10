@@ -14,7 +14,11 @@ namespace AEC_Batch_Data_Haravester.Commands
     /// </summary>
     public sealed class BomCommands
     {
-        /// <summary>Harvest the drawing that is currently open.</summary>
+        /// <summary>
+        /// Harvest the drawing that is currently open. Requires <c>AEC_HARVEST_KEY</c>
+        /// and reports through the same status/diagnostic files as batch runs so both
+        /// desktop and Core Console paths obey one contract.
+        /// </summary>
         [CommandMethod("Extract_BOM")]
         public void ExtractBom()
         {
