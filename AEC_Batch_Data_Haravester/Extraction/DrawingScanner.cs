@@ -47,15 +47,24 @@ namespace AEC_Batch_Data_Haravester.Extraction
         private readonly ExtractorRegistry _registry;
         private readonly IModelSpaceResolver _resolver;
         private readonly bool _includeNestedBlocks;
+        private readonly HarvestFilter _filter;
+        private readonly bool _emitMetadata;
+        private readonly bool _emitCustomData;
 
         public DrawingScanner(
             ExtractorRegistry registry,
             IModelSpaceResolver resolver,
-            bool includeNestedBlocks = false)
+            bool includeNestedBlocks = false,
+            HarvestFilter? filter = null,
+            bool emitMetadata = false,
+            bool emitCustomData = false)
         {
             _registry = registry;
             _resolver = resolver;
             _includeNestedBlocks = includeNestedBlocks;
+            _filter = filter ?? HarvestFilter.All;
+            _emitMetadata = emitMetadata;
+            _emitCustomData = emitCustomData;
         }
 
         public HarvestResult Scan(Database db, string drawingName, IRowSink sink)
@@ -100,7 +109,8 @@ namespace AEC_Batch_Data_Haravester.Extraction
             // Every paper layout is a BlockTableRecord flagged IsLayout. Enumerating the
             // block table needs no document or LayoutManager, which matters because the
             // batch engine opens side databases that have neither.
-            if (tr.GetObject(db.BlockTableId, OpenMode.ForRead) is BlockTable blockTable)
+            if (_filter.IncludePaperSpace
+                && tr.GetObject(db.BlockTableId, OpenMode.ForRead) is BlockTable blockTable)
             {
                 if (_includeNestedBlocks)
                 {
@@ -133,10 +143,28 @@ namespace AEC_Batch_Data_Haravester.Extraction
                         space, PaperSpaceLabel, tr, drawingName, unit, unitCode, sink, unsupported);
                 }
             }
+            else if (_includeNestedBlocks
+                && tr.GetObject(db.BlockTableId, OpenMode.ForRead) is BlockTable skippedPaperBt)
+            {
+                RecordUnresolvedXrefs(skippedPaperBt, tr, unsupported);
+            }
 
-            return new HarvestResult(
+            DrawingMetadata? metadata = null;
+            if (_emitMetadata)
+            {
+                metadata = DrawingMetadataReader.Read(db, tr, drawingName, db.Filename ?? string.Empty);
+                sink.WriteMetadata(metadata);
+            }
+
+            var result = new HarvestResult(
                 totals.Rows, totals.Attributes, totals.Skipped, unit, unitCode,
-                unsupported.ToSortedDictionary());
+                unsupported.ToSortedDictionary(),
+                totals.TableCells,
+                totals.CustomData,
+                metadata);
+
+            sink.SetSummary(result);
+            return result;
         }
 
         private SpaceTotals ScanSpace(
@@ -166,10 +194,15 @@ namespace AEC_Batch_Data_Haravester.Extraction
             HashSet<ObjectId> path)
         {
             var rowBuffer = new List<HarvestRow>(1);
+            var filteredRows = new List<HarvestRow>(1);
             var attributeBuffer = new List<HarvestAttributeRow>(0);
+            var tableCellBuffer = new List<HarvestTableCellRow>(0);
+            var customDataBuffer = new List<HarvestCustomDataRow>(0);
 
             int written = 0;
             int attributes = 0;
+            int tableCells = 0;
+            int customDataCount = 0;
             int skipped = 0;
 
             foreach (ObjectId id in container)
@@ -247,13 +280,17 @@ namespace AEC_Batch_Data_Haravester.Extraction
                 }
 
                 rowBuffer.Clear();
+                filteredRows.Clear();
                 attributeBuffer.Clear();
+                tableCellBuffer.Clear();
+                customDataBuffer.Clear();
 
                 try
                 {
                     EntityExtraction extraction = extractor.Extract(entity, context);
                     rowBuffer.AddRange(extraction.Rows);
                     attributeBuffer.AddRange(extraction.Attributes);
+                    tableCellBuffer.AddRange(extraction.TableCells);
                 }
                 catch (AcException)
                 {
@@ -269,19 +306,52 @@ namespace AEC_Batch_Data_Haravester.Extraction
                     continue;
                 }
 
-                Stamp(rowBuffer, attributeBuffer, context);
+                Stamp(rowBuffer, attributeBuffer, tableCellBuffer, context);
 
-                sink.Write(rowBuffer);
-
-                if (attributeBuffer.Count > 0)
+                foreach (HarvestRow row in rowBuffer)
                 {
-                    sink.WriteAttributes(attributeBuffer);
+                    if (_filter.Matches(row))
+                    {
+                        filteredRows.Add(row);
+                    }
                 }
 
-                written += rowBuffer.Count;
-                attributes += attributeBuffer.Count;
+                if (filteredRows.Count > 0)
+                {
+                    sink.Write(filteredRows);
+                    written += filteredRows.Count;
 
-                if (_includeNestedBlocks && entity is BlockReference block)
+                    if (attributeBuffer.Count > 0)
+                    {
+                        sink.WriteAttributes(attributeBuffer);
+                        attributes += attributeBuffer.Count;
+                    }
+
+                    if (tableCellBuffer.Count > 0)
+                    {
+                        sink.WriteTableCells(tableCellBuffer);
+                        tableCells += tableCellBuffer.Count;
+                    }
+
+                    if (_emitCustomData)
+                    {
+                        IReadOnlyList<HarvestCustomDataRow> custom = CustomDataReader.Read(entity, context);
+                        if (custom.Count > 0)
+                        {
+                            for (int i = 0; i < custom.Count; i++)
+                            {
+                                customDataBuffer.Add(custom[i] with { Container = context.Container });
+                            }
+
+                            sink.WriteCustomData(customDataBuffer);
+                            customDataCount += customDataBuffer.Count;
+                        }
+                    }
+                }
+
+                // Never traverse Table's anonymous *T... graphics block: Table is already
+                // extracted by TableExtractor.
+                if (_includeNestedBlocks && entity is BlockReference block && entity is not Table)
                 {
                     foreach (Matrix3d instanceTransform in BlockExtractor.InstanceTransforms(block))
                     {
@@ -290,12 +360,14 @@ namespace AEC_Batch_Data_Haravester.Extraction
 
                         written += nested.Rows;
                         attributes += nested.Attributes;
+                        tableCells += nested.TableCells;
+                        customDataCount += nested.CustomData;
                         skipped += nested.Skipped;
                     }
                 }
             }
 
-            return new SpaceTotals(written, attributes, skipped);
+            return new SpaceTotals(written, attributes, tableCells, customDataCount, skipped);
         }
 
         /// <summary>
@@ -382,6 +454,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
         private static void Stamp(
             List<HarvestRow> rows,
             List<HarvestAttributeRow> attributes,
+            List<HarvestTableCellRow> tableCells,
             HarvestContext context)
         {
             for (int i = 0; i < rows.Count; i++)
@@ -399,6 +472,11 @@ namespace AEC_Batch_Data_Haravester.Extraction
             for (int i = 0; i < attributes.Count; i++)
             {
                 attributes[i] = attributes[i] with { Container = context.Container };
+            }
+
+            for (int i = 0; i < tableCells.Count; i++)
+            {
+                tableCells[i] = tableCells[i] with { Container = context.Container };
             }
         }
 
@@ -448,10 +526,12 @@ namespace AEC_Batch_Data_Haravester.Extraction
 
         private readonly struct SpaceTotals
         {
-            public SpaceTotals(int rows, int attributes, int skipped)
+            public SpaceTotals(int rows, int attributes, int tableCells, int customData, int skipped)
             {
                 Rows = rows;
                 Attributes = attributes;
+                TableCells = tableCells;
+                CustomData = customData;
                 Skipped = skipped;
             }
 
@@ -459,12 +539,20 @@ namespace AEC_Batch_Data_Haravester.Extraction
 
             public int Attributes { get; }
 
+            public int TableCells { get; }
+
+            public int CustomData { get; }
+
             public int Skipped { get; }
 
             public static SpaceTotals operator +(SpaceTotals a, SpaceTotals b)
             {
                 return new SpaceTotals(
-                    a.Rows + b.Rows, a.Attributes + b.Attributes, a.Skipped + b.Skipped);
+                    a.Rows + b.Rows,
+                    a.Attributes + b.Attributes,
+                    a.TableCells + b.TableCells,
+                    a.CustomData + b.CustomData,
+                    a.Skipped + b.Skipped);
             }
         }
     }

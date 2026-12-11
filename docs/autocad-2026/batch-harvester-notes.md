@@ -98,9 +98,10 @@ output (matches `DATAEXTRACTION`), but less control over schema/flattening.
   the DLL under `TRUSTEDPATHS`.
 - Every verdict now carries `schema` and `tool`, and `/append` rejects a verdict written under
   another schema instead of merging two extraction rules into one CSV. The current contract is
-  schema 5 (adding `Circle` `Area`, true `DBText.AlignmentPoint`, `MInsertBlock` expansion,
-  plain-text `MTextAttribute` values, non-uniform scale curve lengths, layer-0 inheritance, and
-  evaluated dynamic-block geometry traversal under `AEC_HARVEST_NESTED=1`).
+  schema 6 (`1.0.0`), adding `Dimension` and `Table` extractors (+ `.tables.csv`), opt-in
+  single-line JSON / NDJSON, `DrawingMetadata`, `XData`/`ExtensionDictionary` `Xrecord`
+  extraction, declarative config filtering, Autoloader `.bundle` packaging, and the native
+  `.NET 10` `aec-harvest` CLI (while preserving 100% Schema 5 golden parity on the 3 sample DWGs).
 - Entity classes with no extractor are counted by DXF name (`unsupported`,
   `unsupportedTotal`) rather than skipped silently; the sample corpus reports
   `VIEWPORT=8`. Sources and the remaining work are in `harvest-api-research.md`.

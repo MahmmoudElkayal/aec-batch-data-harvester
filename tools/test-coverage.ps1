@@ -12,6 +12,8 @@
 #      code ignored them
 #   5. the status file tells the truth: it names the output schema, counts an unsupported
 #      3DFACE by class, and carries a constant attribute read from the block definition
+#   6. dimensions, merged tables, JSON/NDJSON, drawing metadata, XData/Xrecord, declarative
+#      config filters, real dynamic blocks, and the .NET CLI produce parity with golden output
 #
 # A source-level check proves the plan's "one class + one registration line"
 # property by matching every EntityKind to exactly one extractor and every extractor to
@@ -262,9 +264,21 @@ try {
                 '(entmake (list (cons 0 "BLOCK") (cons 2 "CONSTPROBE") (cons 70 0) (cons 10 (list 0.0 0.0 0.0))))',
                 '(entmake (list (cons 0 "ATTDEF") (cons 8 "0") (cons 10 (list 0.0 0.0 0.0)) (cons 40 0.25) (cons 1 "CONST-VALUE") (cons 2 "CTAG") (cons 3 "constant probe") (cons 70 2)))',
                 '(entmake (list (cons 0 "ENDBLK")))',
-                '(entmake (list (cons 0 "INSERT") (cons 8 "0") (cons 2 "CONSTPROBE") (cons 10 (list 10.0 10.0 0.0)) (cons 410 (getvar "CTAB"))))',
-                '(command "_.QSAVE")'
+                '(entmake (list (cons 0 "INSERT") (cons 8 "0") (cons 2 "CONSTPROBE") (cons 10 (list 10.0 10.0 0.0)) (cons 410 (getvar "CTAB"))))'
             )
+            $fixtureBuilder = Get-ChildItem -LiteralPath (Join-Path $Root 'tests\Harvest.FixtureBuilder\bin') `
+                -Filter 'Harvest.FixtureBuilder.dll' -Recurse -File -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+            Check ($null -ne $fixtureBuilder) 'Harvest.FixtureBuilder.dll built for fixture synthesis'
+            if ($fixtureBuilder) {
+                $lines += @(
+                    'SECURELOAD 0',
+                    ('NETLOAD "' + $fixtureBuilder.FullName + '"'),
+                    'SECURELOAD 1',
+                    'BuildHarvestFixture'
+                )
+            }
+            $lines += '(command "_.QSAVE")'
             [System.IO.File]::WriteAllText(
                 $editScript, (($lines -join "`r`n") + "`r`n"),
                 (New-Object System.Text.UTF8Encoding($false)))
@@ -506,7 +520,7 @@ try {
                 else { $env:AEC_HARVEST_EXCEL_SAFE = $prevExcelSafe }
             }
             Check ($safeCode -eq 0) "excel-safe fixture harvest exits 0 (was $safeCode)"
-            $guardedRows = if (Test-Path -LiteralPath $probeRows) { @(Import-Csv -LiteralPath $probeRows) } else { @() }
+            $guardedRows = @(if (Test-Path -LiteralPath $probeRows) { Import-Csv -LiteralPath $probeRows })
             $guardedText = @($guardedRows | Where-Object { $_.Space -eq 'Paper' -and $_.EntityType -eq 'DBText' -and $_.Name -eq "'=1+1" })
             Check ($guardedText.Count -eq 1) "AEC_HARVEST_EXCEL_SAFE=1 prefixes '=1+1' in Paper DBText"
 
@@ -577,6 +591,109 @@ try {
                     ("a hatch has no length ({0})" -f $areaHatch[0].Length)
             }
 
+            # ---------------------------------------------- 4e dimensions & tables
+            $dimRows = @($fixtureRows | Where-Object { $_.Layer -eq 'AREAPROBE' -and $_.EntityType -eq 'Dimension' })
+            $dimAligned = @($dimRows | Where-Object { $_.Name -eq '25 TYP' -and $_.Length -eq '25.000' })
+            $dimRotated = @($dimRows | Where-Object { $_.Length -eq '15.000' -and -not [string]::IsNullOrWhiteSpace($_.Name) })
+            Check ($dimAligned.Count -eq 1) ("aligned dimension override and measurement 25.000 harvested (found $($dimAligned.Count))")
+            Check ($dimRotated.Count -eq 1) ("rotated dimension style name and measurement 15.000 harvested (found $($dimRotated.Count))")
+
+            $tableRows = @($fixtureRows | Where-Object { $_.Layer -eq 'AREAPROBE' -and $_.EntityType -eq 'Table' })
+            Check ($tableRows.Count -eq 1) ("table entity row is harvested (found $($tableRows.Count))")
+            $probeTables = Join-Path $probeOutput '_rows\Paper Probe-11223344.tables.csv'
+            Check (Test-Path -LiteralPath $probeTables -PathType Leaf) 'per-drawing .tables.csv created'
+            if ($tableRows.Count -eq 1 -and (Test-Path -LiteralPath $probeTables -PathType Leaf)) {
+                $tArea = 0.0
+                [void][double]::TryParse($tableRows[0].Area, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$tArea)
+                Check ($tableRows[0].Name -like '*BOM SCHEDULE*(3x2)*') ("table name summarizes content & size ($($tableRows[0].Name))")
+                Check ($tArea -gt 0.0) ("table bounding area is positive ($($tableRows[0].Area))")
+
+                $cells = @(Import-Csv -LiteralPath $probeTables)
+                Check ($cells.Count -eq 5) ("merged header spans (0,0)-(0,1) yielding 5 unique non-empty cells (found $($cells.Count))")
+                $hdrCell = @($cells | Where-Object { $_.Row -eq '0' -and $_.Column -eq '0' -and $_.Text -eq 'BOM SCHEDULE' -and $_.IsMerged -eq '1' })
+                $doorCell = @($cells | Where-Object { $_.Row -eq '2' -and $_.Column -eq '0' -and $_.Text -eq 'DOOR' })
+                $qtyCell = @($cells | Where-Object { $_.Row -eq '2' -and $_.Column -eq '1' -and $_.Text -eq '4' })
+                Check ($hdrCell.Count -eq 1 -and $doorCell.Count -eq 1 -and $qtyCell.Count -eq 1) 'table cell coordinates and text survived intact'
+            }
+
+            $tableAnonNested = @($nestedRows | Where-Object { $_.Container -match '(^| > )\*T' })
+            Check ($tableAnonNested.Count -eq 0) ("nested traversal never descends into Table *T graphics (found $($tableAnonNested.Count))")
+
+            # ---------------------------------------------- 4f JSON, metadata & XData
+            Remove-Item -LiteralPath (Join-Path $probeOutput '_rows') -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path $probeOutput '_status') -Recurse -Force -ErrorAction SilentlyContinue
+            $prevJson = $env:AEC_HARVEST_JSON
+            $prevMeta = $env:AEC_HARVEST_METADATA
+            $prevXData = $env:AEC_HARVEST_XDATA
+            $env:AEC_HARVEST_JSON = '1'
+            $env:AEC_HARVEST_METADATA = '1'
+            $env:AEC_HARVEST_XDATA = '1'
+            try {
+                & powershell -NoProfile -ExecutionPolicy Bypass -File `
+                    (Join-Path $Root 'tools\run-harvest-batch.ps1') `
+                    -Root $scratch -Manifest $manifest -Script $probeScript `
+                    -Console $console 2>&1 | Out-Null
+                $optCode = $LASTEXITCODE
+            }
+            finally {
+                if ($null -eq $prevJson) { Remove-Item Env:AEC_HARVEST_JSON -ErrorAction SilentlyContinue } else { $env:AEC_HARVEST_JSON = $prevJson }
+                if ($null -eq $prevMeta) { Remove-Item Env:AEC_HARVEST_METADATA -ErrorAction SilentlyContinue } else { $env:AEC_HARVEST_METADATA = $prevMeta }
+                if ($null -eq $prevXData) { Remove-Item Env:AEC_HARVEST_XDATA -ErrorAction SilentlyContinue } else { $env:AEC_HARVEST_XDATA = $prevXData }
+            }
+            Check ($optCode -eq 0) "opt-in JSON/metadata/xdata fixture harvest exits 0 (was $optCode)"
+
+            $probeJsonPath = Join-Path $probeOutput '_rows\Paper Probe-11223344.json'
+            $probeMetaCsv = Join-Path $probeOutput '_rows\Paper Probe-11223344.metadata.csv'
+            $probeMetaJson = Join-Path $probeOutput '_rows\Paper Probe-11223344.metadata.json'
+            $probeXDataCsv = Join-Path $probeOutput '_rows\Paper Probe-11223344.xdata.csv'
+
+            Check (Test-Path -LiteralPath $probeJsonPath -PathType Leaf) 'per-drawing .json written'
+            Check ((Test-Path -LiteralPath $probeMetaCsv -PathType Leaf) -and (Test-Path -LiteralPath $probeMetaJson -PathType Leaf)) 'metadata CSV and JSON written'
+            Check (Test-Path -LiteralPath $probeXDataCsv -PathType Leaf) 'xdata CSV written'
+
+            if (Test-Path -LiteralPath $probeJsonPath -PathType Leaf) {
+                $doc = [System.IO.File]::ReadAllText($probeJsonPath) | ConvertFrom-Json
+                Check ([int]$doc.schema -eq $SchemaVersion) ("JSON schema matches $SchemaVersion")
+                Check ($doc.metadata.title -eq 'Coverage Fixture' -and $doc.metadata.author -eq 'Harvest Test') 'JSON carries DatabaseSummaryInfo Title and Author'
+                Check ($doc.metadata.customProperties.ProjectCode -eq 'AEC-2026') 'JSON carries summary CustomProperties'
+                $layerNames = @($doc.metadata.layers | ForEach-Object { $_.name })
+                Check (($layerNames -contains 'AREAPROBE') -and ($layerNames -contains 'XDATAPROBE')) 'JSON metadata lists AREAPROBE and XDATAPROBE layers'
+                Check (@($doc.metadata.layouts) -contains 'Layout1') 'JSON metadata lists Layout1'
+            }
+
+            if (Test-Path -LiteralPath $probeXDataCsv -PathType Leaf) {
+                $xdRows = @(Import-Csv -LiteralPath $probeXDataCsv)
+                $xdHit = @($xdRows | Where-Object { $_.Source -eq 'XData' -and $_.AppOrDict -eq 'AEC_TEST_APP' -and $_.Value -eq 'XD-PROBE' })
+                $xrHit = @($xdRows | Where-Object { $_.Source -eq 'Xrecord' -and $_.AppOrDict -eq 'AEC_META' -and $_.Value -eq 'XR-PROBE' })
+                Check ($xdHit.Count -eq 1) ("XData RegApp AEC_TEST_APP extracted (found $($xdHit.Count))")
+                Check ($xrHit.Count -eq 1) ("ExtensionDictionary Xrecord AEC_META extracted (found $($xrHit.Count))")
+            }
+
+            # ---------------------------------------------- 4g config filtering
+            Remove-Item -LiteralPath (Join-Path $probeOutput '_rows') -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path $probeOutput '_status') -Recurse -Force -ErrorAction SilentlyContinue
+            $cfgPath = Join-Path $scratch 'filter.config.json'
+            [System.IO.File]::WriteAllText(
+                $cfgPath,
+                '{"includeEntityTypes":["Line"],"includeLayers":["XDATAPROBE"],"includePaperSpace":false}',
+                (New-Object System.Text.UTF8Encoding($false)))
+            $prevCfg = $env:AEC_HARVEST_CONFIG
+            $env:AEC_HARVEST_CONFIG = $cfgPath
+            try {
+                & powershell -NoProfile -ExecutionPolicy Bypass -File `
+                    (Join-Path $Root 'tools\run-harvest-batch.ps1') `
+                    -Root $scratch -Manifest $manifest -Script $probeScript `
+                    -Console $console 2>&1 | Out-Null
+                $cfgCode = $LASTEXITCODE
+            }
+            finally {
+                if ($null -eq $prevCfg) { Remove-Item Env:AEC_HARVEST_CONFIG -ErrorAction SilentlyContinue } else { $env:AEC_HARVEST_CONFIG = $prevCfg }
+            }
+            Check ($cfgCode -eq 0) "config-filtered fixture harvest exits 0 (was $cfgCode)"
+            $filteredRows = @(if (Test-Path -LiteralPath $probeRows -PathType Leaf) { Import-Csv -LiteralPath $probeRows })
+            Check ($filteredRows.Count -eq 1 -and $filteredRows[0].EntityType -eq 'Line' -and $filteredRows[0].Layer -eq 'XDATAPROBE') `
+                ("config filter kept only Line on XDATAPROBE in Model space (found $($filteredRows.Count))")
+
             if ($found.Count -eq 0 -or $nestedLines.Count -eq 0 -or $xrefNestedLines.Count -eq 0 `
                 -or $areaHatch.Count -eq 0) {
                 Write-Host '          supervisor output:'
@@ -634,6 +751,102 @@ try {
         ("the supervisor trusts schema {0} and the engine writes {1}" -f $supervisorVersion, $SchemaVersion)
     Check ($SchemaVersion -eq $mergeVersion) `
         ("the merge trusts schema {0} and the engine writes {1}" -f $mergeVersion, $SchemaVersion)
+
+    # ------------------------------------------------------------------ 6
+    Write-Host ''
+    Write-Host '[6] dynamic blocks and .NET CLI end-to-end parity'
+
+    $dynFixture = Join-Path $Root 'tests\fixtures\dynamic-block.dwg'
+    if (-not (Test-Path -LiteralPath $dynFixture -PathType Leaf)) {
+        $dynFixture = 'C:\Program Files\Autodesk\AutoCAD 2026\Sample\en-us\Dynamic Blocks\Architectural - Metric.dwg'
+    }
+
+    if (Test-Path -LiteralPath $dynFixture -PathType Leaf) {
+        $dynRoot = Join-Path $env:TEMP ('aec-dyn-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path (Join-Path $dynRoot 'Output') -Force | Out-Null
+        $prevNested6 = $env:AEC_HARVEST_NESTED
+        $prevOut6 = $env:AEC_HARVEST_OUTPUT
+        $prevRoot6 = $env:AEC_HARVEST_ROOT
+        try {
+            $dynManifest = Join-Path $dynRoot 'Output\manifest.txt'
+            [System.IO.File]::WriteAllText($dynManifest, "DynProbe-11223344|$dynFixture`r`n", (New-Object System.Text.UTF8Encoding($false)))
+            $env:AEC_HARVEST_NESTED = '1'
+            $env:AEC_HARVEST_OUTPUT = Join-Path $dynRoot 'Output'
+            $env:AEC_HARVEST_ROOT = $dynRoot
+
+            & powershell -NoProfile -ExecutionPolicy Bypass -File `
+                (Join-Path $Root 'tools\run-harvest-batch.ps1') `
+                -Root $dynRoot -Manifest $dynManifest -Script (Join-Path $Root 'Scripts\HarvestBatch.scr') `
+                -Console $console 2>&1 | Out-Null
+            Check ($LASTEXITCODE -eq 0) "dynamic block harvest exited 0 (was $LASTEXITCODE)"
+
+            $dynOkPath = Join-Path $dynRoot 'Output\_status\DynProbe-11223344.ok'
+            $dynCsvPath = Join-Path $dynRoot 'Output\_rows\DynProbe-11223344.csv'
+            if ((Test-Path -LiteralPath $dynOkPath -PathType Leaf) -and (Test-Path -LiteralPath $dynCsvPath -PathType Leaf)) {
+                $dynVerdict = [System.IO.File]::ReadAllText($dynOkPath) | ConvertFrom-Json
+                $dynRows = @(Import-Csv -LiteralPath $dynCsvPath)
+                $dynBlocks = @($dynRows | Where-Object { $_.EntityType -eq 'Block' })
+                $dynAnon = @($dynBlocks | Where-Object { $_.BlockDefinition -match '^\*U\d+$' })
+                $dynNested = @($dynRows | Where-Object { [int]$_.Depth -ge 1 })
+                $dynDims = @($dynRows | Where-Object { $_.EntityType -eq 'Dimension' })
+                $dimUnsupported = $false
+                if ($dynVerdict.unsupported -and $dynVerdict.unsupported.PSObject.Properties.Name -contains 'DIMENSION') {
+                    $dimUnsupported = $true
+                }
+
+                Check ([int]$dynVerdict.schema -eq $SchemaVersion) "dynamic block verdict carries schema $SchemaVersion"
+                Check ($dynBlocks.Count -gt 0 -and $dynAnon.Count -eq 0) ("dynamic block definitions resolve to authored names (blocks=$($dynBlocks.Count), anon=$($dynAnon.Count))")
+                Check ($dynNested.Count -gt 0) ("evaluated *U dynamic block geometry is traversed (nested=$($dynNested.Count))")
+                Check ($dynDims.Count -ge 16 -and -not $dimUnsupported) ("Architectural - Metric Dimensions harvested (found $($dynDims.Count), unsupported=$dimUnsupported)")
+            } else {
+                Check $false 'dynamic block harvest produced .ok and .csv'
+            }
+        }
+        finally {
+            if ($null -eq $prevNested6) { Remove-Item Env:AEC_HARVEST_NESTED -ErrorAction SilentlyContinue } else { $env:AEC_HARVEST_NESTED = $prevNested6 }
+            if ($null -eq $prevOut6) { Remove-Item Env:AEC_HARVEST_OUTPUT -ErrorAction SilentlyContinue } else { $env:AEC_HARVEST_OUTPUT = $prevOut6 }
+            if ($null -eq $prevRoot6) { Remove-Item Env:AEC_HARVEST_ROOT -ErrorAction SilentlyContinue } else { $env:AEC_HARVEST_ROOT = $prevRoot6 }
+            Remove-Item -LiteralPath $dynRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        Write-Host '    skip  no dynamic-block DWG available'
+    }
+
+    $cliExe = Join-Path $Root 'AEC_Batch_Data_Haravester.Cli\bin\Release\net10.0\aec-harvest.exe'
+    if (-not (Test-Path -LiteralPath $cliExe -PathType Leaf)) {
+        $cliExe = Join-Path $Root 'AEC_Batch_Data_Haravester.Cli\bin\Debug\net10.0\aec-harvest.exe'
+    }
+    Check (Test-Path -LiteralPath $cliExe -PathType Leaf) 'aec-harvest.exe CLI is built'
+    if (Test-Path -LiteralPath $cliExe -PathType Leaf) {
+        $cliRoot = Join-Path $env:TEMP ('aec-cli-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path (Join-Path $cliRoot 'Input_DWGs') -Force | Out-Null
+        $pluginNewest = Get-ChildItem -LiteralPath (Join-Path $Root 'AEC_Batch_Data_Haravester\bin') `
+            -Filter 'AEC_Batch_Data_Haravester.dll' -Recurse -File |
+            Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+        try {
+            foreach ($dwgFile in @(Get-ChildItem -LiteralPath $inputDir -Filter '*.dwg' -File | Where-Object { $_.Name -notlike 'ZZ*' })) {
+                Copy-Item -LiteralPath $dwgFile.FullName -Destination (Join-Path $cliRoot ('Input_DWGs\' + $dwgFile.Name))
+            }
+            $prevOutCli = $env:AEC_HARVEST_OUTPUT
+            $prevRootCli = $env:AEC_HARVEST_ROOT
+            Remove-Item Env:AEC_HARVEST_OUTPUT, Env:AEC_HARVEST_ROOT -ErrorAction SilentlyContinue
+            try {
+                & $cliExe run --root $cliRoot --dll $pluginNewest.FullName --console $console | Out-Null
+                $cliRunCode = $LASTEXITCODE
+            }
+            finally {
+                if ($null -ne $prevOutCli) { $env:AEC_HARVEST_OUTPUT = $prevOutCli }
+                if ($null -ne $prevRootCli) { $env:AEC_HARVEST_ROOT = $prevRootCli }
+            }
+            Check ($cliRunCode -eq 0) "aec-harvest run exits 0 on sample corpus (was $cliRunCode)"
+
+            & $cliExe check-golden --root $cliRoot --golden (Join-Path $Root 'tests\golden') --compare-output | Out-Null
+            Check ($LASTEXITCODE -eq 0) "aec-harvest check-golden --compare-output matches golden baseline (exit $LASTEXITCODE)"
+        }
+        finally {
+            Remove-Item -LiteralPath $cliRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 finally {
     Remove-Item Env:AEC_HARVEST_OUTPUT -ErrorAction SilentlyContinue

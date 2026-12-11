@@ -16,12 +16,13 @@
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-		<Version>0.5.0</Version>
+		<Version>1.0.0</Version>
 	</PropertyGroup>
 
 	<ItemGroup>
 		<!-- The checks live in their own process and exercise internal members. -->
 		<InternalsVisibleTo Include="Harvest.Checks" />
+		<InternalsVisibleTo Include="aec-harvest" />
 	</ItemGroup>
 
 </Project>

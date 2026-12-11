@@ -23,7 +23,15 @@ namespace AEC_Batch_Data_Haravester.Output
 
         void WriteAttributes(IReadOnlyList<HarvestAttributeRow> rows);
 
-        /// <summary>Flush and publish both files. Only call when extraction succeeded.</summary>
+        void WriteTableCells(IReadOnlyList<HarvestTableCellRow> rows) { }
+
+        void WriteCustomData(IReadOnlyList<HarvestCustomDataRow> rows) { }
+
+        void WriteMetadata(DrawingMetadata metadata) { }
+
+        void SetSummary(HarvestResult result) { }
+
+        /// <summary>Flush and publish all output files. Only call when extraction succeeded.</summary>
         void Complete();
     }
 }

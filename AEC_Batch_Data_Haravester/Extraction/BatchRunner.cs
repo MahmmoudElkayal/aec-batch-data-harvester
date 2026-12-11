@@ -63,7 +63,7 @@ namespace AEC_Batch_Data_Haravester.Extraction
                     // a stale .ok and misblaming a sibling drawing.
                     reporter.Clear();
 
-                    HarvestResult result = HarvestOne(entry, options, formatter, attributeFormatter);
+                    HarvestResult result = HarvestOne(entry, options, formatter, attributeFormatter, settings);
 
                     stopwatch.Stop();
 
@@ -139,7 +139,8 @@ namespace AEC_Batch_Data_Haravester.Extraction
             BatchEntry entry,
             HarvestOptions options,
             CsvFormatter formatter,
-            AttributeCsvFormatter attributeFormatter)
+            AttributeCsvFormatter attributeFormatter,
+            HarvestProcessSettings settings)
         {
             // A side database needs no Document and cannot disturb an open drawing. Read
             // share is deliberate: it fails loudly if AutoCAD has the file open for write,
@@ -148,8 +149,14 @@ namespace AEC_Batch_Data_Haravester.Extraction
             db.ReadDwgFile(entry.Path, FileShare.Read, allowCPConversion: true, password: "");
             db.CloseInput(closeFile: true);
 
-            using var sink = new CsvRowSink(options, formatter, attributeFormatter);
-            HarvestResult result = new DrawingScanner(Registry, Resolver, options.IncludeNestedBlocks)
+            using IRowSink sink = HarvestRunner.CreateSink(options, formatter, attributeFormatter);
+            HarvestResult result = new DrawingScanner(
+                    Registry,
+                    Resolver,
+                    options.IncludeNestedBlocks,
+                    options.Filter,
+                    emitMetadata: settings.EmitMetadata || settings.EmitJson,
+                    emitCustomData: settings.EmitCustomData)
                 .Scan(db, Path.GetFileName(entry.Path), sink);
 
             sink.Complete();

@@ -16,6 +16,8 @@
         MText,
         Solid,
         Curve,
-        Hatch
+        Hatch,
+        Dimension,
+        Table
     }
 }

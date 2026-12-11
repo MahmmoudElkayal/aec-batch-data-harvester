@@ -49,12 +49,24 @@ jobs:
           & .\tests\Harvest.Checks\bin\Release\net10.0\Harvest.Checks.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # "51 passed" could equally mean the checks never ran or the runner cannot report a
+      # "70 passed" could equally mean the checks never ran or the runner cannot report a
       # failure. This mode makes one check fail on purpose and asserts it is reported.
       - name: Prove the check runner can fail
         shell: pwsh
         run: |
           & .\tests\Harvest.Checks\bin\Release\net10.0\Harvest.Checks.exe --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and verify the .NET CLI
+        shell: pwsh
+        run: |
+          dotnet build AEC_Batch_Data_Haravester.Cli/AEC_Batch_Data_Haravester.Cli.csproj -c Release --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\AEC_Batch_Data_Haravester.Cli\bin\Release\net10.0\aec-harvest.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\AEC_Batch_Data_Haravester.Cli\bin\Release\net10.0\aec-harvest.exe validate-config harvest.config.example.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\AEC_Batch_Data_Haravester.Cli\bin\Release\net10.0\aec-harvest.exe check-golden
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # The tools are PowerShell, so a syntax error is invisible to dotnet build and would
@@ -112,6 +124,10 @@ jobs:
         shell: powershell
         run: .\tools\merge-rows.ps1 -SelfTest
 
+      - name: Bundle packaging self-test
+        shell: powershell
+        run: .\tools\build-bundle.ps1 -SelfTest
+
       # Three numbers have to agree or the pipeline silently mixes extraction rules:
       # the engine's HarvestSchema.Version, the supervisor's $SchemaVersion (it refuses a
       # verdict written under another schema), and the merge's $SchemaVersion.
@@ -155,13 +171,24 @@ jobs:
 
           $coreVersion = Get-Group 'AEC_Batch_Data_Haravester.Core\AEC_Batch_Data_Haravester.Core.csproj' '<Version>([^<]+)</Version>'
           $pluginVersion = Get-Group 'AEC_Batch_Data_Haravester\AEC_Batch_Data_Haravester.csproj' '<Version>([^<]+)</Version>'
+          $cliVersion = Get-Group 'AEC_Batch_Data_Haravester.Cli\AEC_Batch_Data_Haravester.Cli.csproj' '<Version>([^<]+)</Version>'
+          $bundleVersion = Get-Group 'packaging\PackageContents.xml' 'AppVersion="([^"]+)"'
           if (-not $coreVersion) { Fail 'the core project does not declare <Version>' }
           if (-not $pluginVersion) { Fail 'the plug-in project does not declare <Version>' }
+          if (-not $cliVersion) { Fail 'the CLI project does not declare <Version>' }
+          if (-not $bundleVersion) { Fail 'packaging\PackageContents.xml does not declare AppVersion' }
           if ($coreVersion -and $pluginVersion -and $coreVersion -ne $pluginVersion) {
             Fail "version drift: core $coreVersion, plug-in $pluginVersion"
           }
-          if ($coreVersion -and $pluginVersion -and $coreVersion -eq $pluginVersion) {
-            Write-Host "assembly version: both projects declare $coreVersion"
+          if ($coreVersion -and $cliVersion -and $coreVersion -ne $cliVersion) {
+            Fail "version drift: core $coreVersion, CLI $cliVersion"
+          }
+          if ($coreVersion -and $bundleVersion -and $coreVersion -ne $bundleVersion) {
+            Fail "version drift: core $coreVersion, bundle $bundleVersion"
+          }
+          if ($coreVersion -and $pluginVersion -and $cliVersion -and $bundleVersion -and
+              $coreVersion -eq $pluginVersion -and $coreVersion -eq $cliVersion -and $coreVersion -eq $bundleVersion) {
+            Write-Host "assembly version: core, plug-in, CLI and bundle all declare $coreVersion"
           }
 
           # The paths tools\test-coverage.ps1 reads. They moved when the AutoCAD-free half
@@ -170,7 +197,10 @@ jobs:
           $required = @(
             'AEC_Batch_Data_Haravester.Core\Core\HarvestSchema.cs',
             'AEC_Batch_Data_Haravester.Core\Core\EntityKind.cs',
+            'AEC_Batch_Data_Haravester.Cli\AEC_Batch_Data_Haravester.Cli.csproj',
             'AEC_Batch_Data_Haravester\Extraction\ExtractorRegistry.cs',
+            'packaging\PackageContents.xml',
+            'tools\build-bundle.ps1',
             'tools\test-coverage.ps1',
             'tests\golden\summary.csv'
           )

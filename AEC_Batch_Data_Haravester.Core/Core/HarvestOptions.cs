@@ -17,7 +17,11 @@ namespace AEC_Batch_Data_Haravester.Core
         string OutputFolder,
         bool ExcelSafe,
         bool Utf8Bom,
-        bool IncludeNestedBlocks);
+        bool IncludeNestedBlocks,
+        bool EmitJson = false,
+        bool EmitMetadata = false,
+        bool EmitCustomData = false,
+        HarvestFilter? Filter = null);
 
     /// <summary>
     /// Everything one harvest run needs, resolved from the environment exactly once.
@@ -63,6 +67,18 @@ namespace AEC_Batch_Data_Haravester.Core
         /// is reached once per placement. On for exactly "1", like every other switch.
         /// </summary>
         public const string NestedBlocksVariable = "AEC_HARVEST_NESTED";
+
+        /// <summary>Opt-in structured per-drawing JSON output (and merged NDJSON).</summary>
+        public const string JsonVariable = "AEC_HARVEST_JSON";
+
+        /// <summary>Opt-in drawing summary info, layers, styles and layouts export.</summary>
+        public const string MetadataVariable = "AEC_HARVEST_METADATA";
+
+        /// <summary>Opt-in XData and ExtensionDictionary Xrecord extraction.</summary>
+        public const string XDataVariable = "AEC_HARVEST_XDATA";
+
+        /// <summary>Path to a JSON configuration file (<see cref="HarvestConfig"/>).</summary>
+        public const string ConfigVariable = "AEC_HARVEST_CONFIG";
 
         public const string OutputFileName = "Extracted_BOM.csv";
         public const string StatusFolderName = "_status";
@@ -125,13 +141,25 @@ namespace AEC_Batch_Data_Haravester.Core
         }
 
         private HarvestOptions(
-            string outputFolder, string key, bool excelSafe, bool utf8Bom, bool nestedBlocks)
+            string outputFolder,
+            string key,
+            bool excelSafe,
+            bool utf8Bom,
+            bool nestedBlocks,
+            bool emitJson,
+            bool emitMetadata,
+            bool emitCustomData,
+            HarvestFilter filter)
         {
             OutputFolder = outputFolder;
             Key = key;
             ExcelSafe = excelSafe;
             Utf8Bom = utf8Bom;
             IncludeNestedBlocks = nestedBlocks;
+            EmitJson = emitJson;
+            EmitMetadata = emitMetadata;
+            EmitCustomData = emitCustomData;
+            Filter = filter;
         }
 
         /// <summary>Where rows and status files go. Never empty.</summary>
@@ -155,6 +183,18 @@ namespace AEC_Batch_Data_Haravester.Core
 
         /// <summary>Descend into block definitions and report the geometry they contain.</summary>
         public bool IncludeNestedBlocks { get; }
+
+        /// <summary>Write structured JSON alongside CSV.</summary>
+        public bool EmitJson { get; }
+
+        /// <summary>Write drawing-level metadata CSV and JSON files.</summary>
+        public bool EmitMetadata { get; }
+
+        /// <summary>Extract entity XData and ExtensionDictionary Xrecords.</summary>
+        public bool EmitCustomData { get; }
+
+        /// <summary>Declarative entity/layer/space filter applied during scan.</summary>
+        public HarvestFilter Filter { get; }
 
         public string StatusFolder => Path.Combine(OutputFolder, StatusFolderName);
 
@@ -207,30 +247,49 @@ namespace AEC_Batch_Data_Haravester.Core
                 normalizedKey,
                 settings.ExcelSafe,
                 settings.Utf8Bom,
-                settings.IncludeNestedBlocks);
+                settings.IncludeNestedBlocks,
+                settings.EmitJson,
+                settings.EmitMetadata,
+                settings.EmitCustomData,
+                settings.Filter ?? HarvestFilter.All);
         }
 
         /// <summary>
         /// Reads the chunk-wide switches once. <see cref="BatchRunner"/> calls this per
         /// chunk process, so every drawing in a chunk is formatted and placed identically.
+        /// Explicit environment variables override matching defaults from <see cref="ConfigVariable"/>.
         /// </summary>
         public static HarvestProcessSettings ResolveProcessSettings()
         {
+            string? configPath = Environment.GetEnvironmentVariable(ConfigVariable);
+            HarvestConfig? config = string.IsNullOrWhiteSpace(configPath)
+                ? null
+                : HarvestConfig.LoadFile(configPath!);
+
             return new HarvestProcessSettings(
                 ResolveOutputFolder(),
-                IsEnabled(ExcelSafeVariable),
-                IsEnabled(Utf8BomVariable),
-                IsEnabled(NestedBlocksVariable));
+                ResolveSwitch(ExcelSafeVariable, config?.ExcelSafe),
+                ResolveSwitch(Utf8BomVariable, config?.Utf8Bom),
+                ResolveSwitch(NestedBlocksVariable, config?.Nested),
+                ResolveSwitch(JsonVariable, config?.Json),
+                ResolveSwitch(MetadataVariable, config?.Metadata),
+                ResolveSwitch(XDataVariable, config?.XData),
+                HarvestFilter.FromConfig(config));
         }
 
         /// <summary>
-        /// A switch is on only for the value "1". Anything else - including "true" -
-        /// is off, so a typo cannot silently rewrite values or add a BOM.
+        /// A switch is on only for the value "1" (when explicitly set in the environment),
+        /// or when enabled by the loaded config if unset in the environment.
         /// </summary>
-        private static bool IsEnabled(string variable)
+        private static bool ResolveSwitch(string variable, bool? configDefault)
         {
-            return string.Equals(
-                Environment.GetEnvironmentVariable(variable)?.Trim(), "1", StringComparison.Ordinal);
+            string? raw = Environment.GetEnvironmentVariable(variable);
+            if (raw is not null)
+            {
+                return string.Equals(raw.Trim(), "1", StringComparison.Ordinal);
+            }
+
+            return configDefault == true;
         }
 
         /// <summary>

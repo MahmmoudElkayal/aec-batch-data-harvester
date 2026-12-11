@@ -16,25 +16,37 @@ namespace AEC_Batch_Data_Haravester.Extraction
     {
         private static readonly HarvestRow[] NoRows = Array.Empty<HarvestRow>();
         private static readonly HarvestAttributeRow[] NoAttributes = Array.Empty<HarvestAttributeRow>();
+        private static readonly HarvestTableCellRow[] NoTableCells = Array.Empty<HarvestTableCellRow>();
 
         public EntityExtraction(
             IReadOnlyList<HarvestRow> rows,
             IReadOnlyList<HarvestAttributeRow> attributes)
+            : this(rows, attributes, NoTableCells)
+        {
+        }
+
+        public EntityExtraction(
+            IReadOnlyList<HarvestRow> rows,
+            IReadOnlyList<HarvestAttributeRow> attributes,
+            IReadOnlyList<HarvestTableCellRow> tableCells)
         {
             Rows = rows;
             Attributes = attributes;
+            TableCells = tableCells;
         }
 
         public IReadOnlyList<HarvestRow> Rows { get; }
 
         public IReadOnlyList<HarvestAttributeRow> Attributes { get; }
 
+        public IReadOnlyList<HarvestTableCellRow> TableCells { get; }
+
         /// <summary>One entity row, no attributes - the common case.</summary>
         public static EntityExtraction FromRow(HarvestRow row)
         {
-            return new EntityExtraction(new[] { row }, NoAttributes);
+            return new EntityExtraction(new[] { row }, NoAttributes, NoTableCells);
         }
 
-        public static EntityExtraction Empty => new EntityExtraction(NoRows, NoAttributes);
+        public static EntityExtraction Empty => new EntityExtraction(NoRows, NoAttributes, NoTableCells);
     }
 }

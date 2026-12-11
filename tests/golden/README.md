@@ -56,6 +56,10 @@ re-capture updated only `Assembly Sample.csv` (64 `Circle` rows gaining `Area` a
 `DBText` rows corrected to `AlignmentPoint`), leaving `Floor Plan Sample.csv`, `House Designer.csv`,
 and all attribute baselines byte-identical. No row was added, removed or reordered.
 
+Note: Schema 6 (`1.0.0`) added `Dimension` and `Table` extractors plus opt-in JSON, metadata,
+and XData side outputs without altering any row on the three sample corpus DWGs (which contain
+no dimensions or tables), so the Schema 5 reference bytes remain the active golden baseline.
+
 ## Format notes
 
 - UTF-8, **no BOM**, CRLF line endings, one trailing CRLF - the bytes the pipeline writes

@@ -67,7 +67,7 @@ $summary   = Join-Path $statusDir '_batch.json'
 # The output contract this supervisor is willing to trust, in step with
 # HarvestSchema.Version (AEC_Batch_Data_Haravester.Core\Core\HarvestSchema.cs).
 # tools\test-coverage.ps1 and CI fail if the two drift apart.
-$SchemaVersion = 5
+$SchemaVersion = 6
 
 if (-not $Manifest) { $Manifest = Join-Path $outputDir 'manifest.txt' }
 if (-not $Script)   { $Script   = Join-Path $Root 'Scripts\HarvestBatch.scr' }
@@ -540,10 +540,10 @@ function Complete-Chunk($slot) {
             # Partial files from the killed process are not data - but only this chunk's.
             # Another chunk may be publishing its own files right now.
             foreach ($entry in $chunk) {
-                Remove-Item -LiteralPath (Join-Path $rowsDir ($entry.Key + '.csv.tmp')) `
-                    -Force -ErrorAction SilentlyContinue
-                Remove-Item -LiteralPath (Join-Path $rowsDir ($entry.Key + '.attributes.csv.tmp')) `
-                    -Force -ErrorAction SilentlyContinue
+                foreach ($tmpExt in @('.csv.tmp', '.attributes.csv.tmp', '.tables.csv.tmp', '.xdata.csv.tmp', '.json.tmp')) {
+                    Remove-Item -LiteralPath (Join-Path $rowsDir ($entry.Key + $tmpExt)) `
+                        -Force -ErrorAction SilentlyContinue
+                }
             }
         }
         else {

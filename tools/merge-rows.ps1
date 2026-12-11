@@ -32,7 +32,7 @@
 param(
     [string] $Root,
     [string] $Manifest,
-    [int] $SchemaVersion = 5,
+    [int] $SchemaVersion = 6,
     [switch] $SelfTest
 )
 
@@ -75,13 +75,17 @@ if ($SelfTest) {
         [System.IO.File]::WriteAllText($mFile,
             "B-11111111|C:\In\B.dwg`r`nPlan[1]-22222222|C:\In\Plan[1].dwg`r`n", $utf8NoBom)
 
-        # Valid completed pair for B and Plan[1]
+        # Valid completed pair + tables + json (and a stray .metadata.json that must stay out of NDJSON)
         [System.IO.File]::WriteAllText((Join-Path $rDir 'B-11111111.csv'), "Drawing,Val`r`nB.dwg,2`r`n", $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $rDir 'B-11111111.attributes.csv'), "Drawing,Tag`r`nB.dwg,T2`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $rDir 'B-11111111.tables.csv'), "Drawing,Text`r`nB.dwg,CellB`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $rDir 'B-11111111.json'), '{"drawing":"B.dwg"}', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $rDir 'B-11111111.metadata.json'), '{"drawing":"B.dwg"}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $sDir 'B-11111111.ok'), ('{"ok":true,"schema":' + $SchemaVersion + '}'), $utf8NoBom)
 
         [System.IO.File]::WriteAllText((Join-Path $rDir 'Plan[1]-22222222.csv'), "Drawing,Val`r`nPlan[1].dwg,1`r`n", $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $rDir 'Plan[1]-22222222.attributes.csv'), "Drawing,Tag`r`nPlan[1].dwg,T1`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $rDir 'Plan[1]-22222222.json'), '{"drawing":"Plan[1].dwg"}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $sDir 'Plan[1]-22222222.ok'), ('{"ok":true,"schema":' + $SchemaVersion + '}'), $utf8NoBom)
 
         # 1. Temp file (must never merge)
@@ -107,6 +111,13 @@ if ($SelfTest) {
         Assert ($mergedLines.Count -eq 3) "only 2 manifest-listed valid files merged (lines=$($mergedLines.Count))"
         Assert ($mergedLines[1] -eq 'B.dwg,2' -and $mergedLines[2] -eq 'Plan[1].dwg,1') `
             'ordinal sort order and bracket key Plan[1] merged'
+
+        $tablesFile = Join-Path $outDir 'Extracted_Tables.csv'
+        $ndjsonFile = Join-Path $outDir 'Extracted_BOM.ndjson'
+        Assert (Test-Path -LiteralPath $tablesFile -PathType Leaf) 'Extracted_Tables.csv merged when .tables.csv present'
+        $ndjsonLines = @([System.IO.File]::ReadAllLines($ndjsonFile))
+        Assert ($ndjsonLines.Count -eq 2 -and $ndjsonLines[0] -eq '{"drawing":"B.dwg"}' -and $ndjsonLines[1] -eq '{"drawing":"Plan[1].dwg"}') `
+            'Extracted_BOM.ndjson includes .json docs in ordinal order and excludes .metadata.json'
 
         $hash1 = (Get-FileHash -LiteralPath $bomFile -Algorithm SHA256).Hash
         & powershell -NoProfile -ExecutionPolicy Bypass -File $selfScript -Root $scratch -Manifest $mFile -SchemaVersion $SchemaVersion | Out-Null
@@ -145,8 +156,12 @@ $Root = [System.IO.Path]::GetFullPath($Root)
 
 $rowsDir = Join-Path $Root 'Output\_rows'
 $statusDir = Join-Path $Root 'Output\_status'
-$entityTarget = Join-Path $Root 'Output\Extracted_BOM.csv'
+$entityTarget    = Join-Path $Root 'Output\Extracted_BOM.csv'
 $attributeTarget = Join-Path $Root 'Output\Extracted_Attributes.csv'
+$tableTarget     = Join-Path $Root 'Output\Extracted_Tables.csv'
+$metadataTarget  = Join-Path $Root 'Output\Extracted_Metadata.csv'
+$xdataTarget     = Join-Path $Root 'Output\Extracted_XData.csv'
+$ndjsonTarget    = Join-Path $Root 'Output\Extracted_BOM.ndjson'
 if (-not $Manifest) {
     $defaultManifest = Join-Path $Root 'Output\manifest.txt'
     if (Test-Path -LiteralPath $defaultManifest -PathType Leaf) { $Manifest = $defaultManifest }
@@ -184,11 +199,10 @@ if ($Manifest) {
 
 # ---------------------------------------------------------------- file families
 function Get-Key([System.IO.FileInfo] $file) {
-    # The attribute suffix must be stripped before the extension, or the .ok for
-    # "Plan-1a2b3c4d.attributes.csv" would be looked up as "Plan-1a2b3c4d.attributes.ok".
-    $suffix = '.attributes.csv'
-    if ($file.Name.EndsWith($suffix, [System.StringComparison]::OrdinalIgnoreCase)) {
-        return $file.Name.Substring(0, $file.Name.Length - $suffix.Length)
+    foreach ($suffix in @('.attributes.csv', '.tables.csv', '.metadata.csv', '.xdata.csv')) {
+        if ($file.Name.EndsWith($suffix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $file.Name.Substring(0, $file.Name.Length - $suffix.Length)
+        }
     }
     return [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
 }
@@ -218,23 +232,35 @@ function Get-Reported([System.IO.FileInfo] $file) {
     }
 }
 
-$allCsv = @(Get-ChildItem -LiteralPath $rowsDir -Filter '*.csv' -File)
-[System.Array]::Sort($allCsv, [System.Comparison[System.IO.FileInfo]]{
+$allCandidates = @(Get-ChildItem -LiteralPath $rowsDir -File | Where-Object {
+    $_.Name.EndsWith('.csv', [System.StringComparison]::OrdinalIgnoreCase) -or
+    ($_.Name.EndsWith('.json', [System.StringComparison]::OrdinalIgnoreCase) -and
+     -not $_.Name.EndsWith('.metadata.json', [System.StringComparison]::OrdinalIgnoreCase))
+})
+[System.Array]::Sort($allCandidates, [System.Comparison[System.IO.FileInfo]]{
     param($x, $y)
     [System.StringComparer]::OrdinalIgnoreCase.Compare($x.Name, $y.Name)
 })
 
-$entityFiles = @($allCsv |
-    Where-Object { -not $_.Name.EndsWith('.attributes.csv', [System.StringComparison]::OrdinalIgnoreCase) } |
-    Where-Object { Get-Reported $_ })
+$allCsv = @($allCandidates | Where-Object { $_.Name.EndsWith('.csv', [System.StringComparison]::OrdinalIgnoreCase) })
+$reported = @($allCandidates | Where-Object { Get-Reported $_ })
 
-$attributeFiles = @($allCsv |
-    Where-Object { $_.Name.EndsWith('.attributes.csv', [System.StringComparison]::OrdinalIgnoreCase) } |
-    Where-Object { Get-Reported $_ })
+$entityFiles = @($reported | Where-Object {
+    $_.Name.EndsWith('.csv', [System.StringComparison]::OrdinalIgnoreCase) -and
+    -not $_.Name.EndsWith('.attributes.csv', [System.StringComparison]::OrdinalIgnoreCase) -and
+    -not $_.Name.EndsWith('.tables.csv', [System.StringComparison]::OrdinalIgnoreCase) -and
+    -not $_.Name.EndsWith('.metadata.csv', [System.StringComparison]::OrdinalIgnoreCase) -and
+    -not $_.Name.EndsWith('.xdata.csv', [System.StringComparison]::OrdinalIgnoreCase)
+})
+$attributeFiles = @($reported | Where-Object { $_.Name.EndsWith('.attributes.csv', [System.StringComparison]::OrdinalIgnoreCase) })
+$tableFiles     = @($reported | Where-Object { $_.Name.EndsWith('.tables.csv', [System.StringComparison]::OrdinalIgnoreCase) })
+$metadataFiles  = @($reported | Where-Object { $_.Name.EndsWith('.metadata.csv', [System.StringComparison]::OrdinalIgnoreCase) })
+$xdataFiles     = @($reported | Where-Object { $_.Name.EndsWith('.xdata.csv', [System.StringComparison]::OrdinalIgnoreCase) })
+$jsonFiles      = @($reported | Where-Object { $_.Name.EndsWith('.json', [System.StringComparison]::OrdinalIgnoreCase) })
 
-$skipped = $allCsv.Count - $entityFiles.Count - $attributeFiles.Count
+$skipped = $allCandidates.Count - $reported.Count
 if ($skipped -gt 0) {
-    Write-Host ("[WARN] {0} row file(s) excluded (no matching schema-{1} .ok, failed, or absent from manifest)." -f $skipped, $SchemaVersion)
+    Write-Host ("[WARN] {0} output file(s) excluded (no matching schema-{1} .ok, failed, or absent from manifest)." -f $skipped, $SchemaVersion)
 }
 
 if ($entityFiles.Count -eq 0) {
@@ -294,16 +320,52 @@ function Merge-Family([System.IO.FileInfo[]] $files, [string] $target, [string] 
 
 $mismatched = Merge-Family $entityFiles $entityTarget 'Merged'
 
-if ($attributeFiles.Count -eq 0) {
-    # A drawing with no attributes still writes a header-only file, so this only happens
-    # for stale files. Do not leave the old merged file looking current.
-    if (Test-Path -LiteralPath $attributeTarget) {
-        Remove-Item -LiteralPath $attributeTarget -Force -ErrorAction SilentlyContinue
+function Merge-Optional([System.IO.FileInfo[]] $files, [string] $target, [string] $label, [string] $warnWhenEmpty) {
+    if ($files.Count -eq 0) {
+        if (Test-Path -LiteralPath $target) {
+            Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+        }
+        if ($warnWhenEmpty) { Write-Host $warnWhenEmpty }
+        return 0
     }
-    Write-Host '[WARN] No attribute files to merge.'
+    return (Merge-Family $files $target $label)
+}
+
+$mismatched += Merge-Optional $attributeFiles $attributeTarget 'Attrs' '[WARN] No attribute files to merge.'
+$mismatched += Merge-Optional $tableFiles     $tableTarget     'Tables' ''
+$mismatched += Merge-Optional $metadataFiles  $metadataTarget  'Metadata' ''
+$mismatched += Merge-Optional $xdataFiles     $xdataTarget     'XData' ''
+
+if ($jsonFiles.Count -eq 0) {
+    if (Test-Path -LiteralPath $ndjsonTarget) {
+        Remove-Item -LiteralPath $ndjsonTarget -Force -ErrorAction SilentlyContinue
+    }
 }
 else {
-    $mismatched += Merge-Family $attributeFiles $attributeTarget 'Attrs'
+    $utf8NoBomNdjson = New-Object System.Text.UTF8Encoding($false)
+    $tempNdjson = $ndjsonTarget + '.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp'
+    $ndWriter = New-Object System.IO.StreamWriter($tempNdjson, $false, $utf8NoBomNdjson, 65536)
+    $docCount = 0
+    try {
+        try {
+            foreach ($file in $jsonFiles) {
+                $doc = [System.IO.File]::ReadAllText($file.FullName).Trim()
+                if ($doc.Length -eq 0) { continue }
+                $ndWriter.WriteLine($doc)
+                $docCount++
+            }
+        }
+        finally {
+            $ndWriter.Dispose()
+        }
+        Move-FileForce $tempNdjson $ndjsonTarget
+        Write-Host ("{0,-9}: {1} file(s), {2} doc(s) -> {3}" -f 'NDJSON', $jsonFiles.Count, $docCount, $ndjsonTarget)
+    }
+    finally {
+        if ([System.IO.File]::Exists($tempNdjson)) {
+            Remove-Item -LiteralPath $tempNdjson -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 if ($mismatched -gt 0) {

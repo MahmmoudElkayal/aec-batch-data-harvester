@@ -7,7 +7,7 @@ using AEC_Batch_Data_Haravester.Core;
 namespace AEC_Batch_Data_Haravester.Output
 {
     /// <summary>
-    /// Writes one drawing's rows to its own pair of files, temp-then-rename.
+    /// Writes one drawing's rows to its own files, temp-then-rename.
     ///
     /// Three properties come from that one decision:
     ///  - a crash mid-drawing leaves .tmp files, never a half-written .csv that a merge
@@ -17,9 +17,10 @@ namespace AEC_Batch_Data_Haravester.Output
     ///  - drawings can be processed in any order, or in parallel later, because no two
     ///    write to the same target.
     ///
-    /// The attribute file is written even when the drawing has no attributes: the header
-    /// alone is a valid, empty table, and its presence is part of the drawing's output
-    /// contract, so a resume can tell a complete drawing from an interrupted one.
+    /// Both the entity file and the attribute file are always written (the attribute header
+    /// alone is a valid empty table). Optional side files (<c>.tables.csv</c>,
+    /// <c>.xdata.csv</c>, <c>.metadata.csv</c>, <c>.metadata.json</c>) use the same
+    /// temp-then-rename protocol and stale copies are removed when a re-run produces none.
     /// </summary>
     public sealed class CsvRowSink : IRowSink
     {
@@ -27,20 +28,35 @@ namespace AEC_Batch_Data_Haravester.Output
         // 1 KiB buffer meant thousands of small writes per file.
         private const int BufferSize = 65536;
 
+        private readonly HarvestOptions _options;
         private readonly CsvFormatter _formatter;
         private readonly AttributeCsvFormatter _attributeFormatter;
+        private readonly TableCellCsvFormatter _tableCellFormatter;
+        private readonly CustomDataCsvFormatter _customDataFormatter;
+        private readonly MetadataCsvFormatter _metadataFormatter;
         private readonly Encoding _encoding;
         private readonly string _tempPath;
         private readonly string _attributeTempPath;
+        private readonly string _tableTempPath;
+        private readonly string _customDataTempPath;
+        private readonly string _metadataCsvTempPath;
+        private readonly string _metadataJsonTempPath;
         private readonly StreamWriter _writer;
         private readonly StreamWriter _attributeWriter;
+        private StreamWriter? _tableWriter;
+        private StreamWriter? _customDataWriter;
+        private DrawingMetadata? _metadata;
         private bool _completed;
 
         public CsvRowSink(
             HarvestOptions options, CsvFormatter formatter, AttributeCsvFormatter attributeFormatter)
         {
+            _options = options;
             _formatter = formatter;
             _attributeFormatter = attributeFormatter;
+            _tableCellFormatter = new TableCellCsvFormatter(options.ExcelSafe);
+            _customDataFormatter = new CustomDataCsvFormatter(options.ExcelSafe);
+            _metadataFormatter = new MetadataCsvFormatter(options.ExcelSafe);
 
             // No BOM by default, so the file opens cleanly in parsers. Windows Excel reads
             // BOM-less UTF-8 as ANSI, so AEC_HARVEST_UTF8_BOM=1 is the opt-in for that.
@@ -48,39 +64,50 @@ namespace AEC_Batch_Data_Haravester.Output
 
             Directory.CreateDirectory(options.RowsFolder);
 
-            Path = System.IO.Path.Combine(options.RowsFolder, options.Key + ".csv");
-            AttributePath = System.IO.Path.Combine(
-                options.RowsFolder, options.Key + ".attributes.csv");
+            string stem = System.IO.Path.Combine(options.RowsFolder, options.Key);
+            Path = stem + ".csv";
+            AttributePath = stem + ".attributes.csv";
+            TablePath = stem + ".tables.csv";
+            CustomDataPath = stem + ".xdata.csv";
+            MetadataCsvPath = stem + ".metadata.csv";
+            MetadataJsonPath = stem + ".metadata.json";
 
             _tempPath = Path + ".tmp";
             _attributeTempPath = AttributePath + ".tmp";
+            _tableTempPath = TablePath + ".tmp";
+            _customDataTempPath = CustomDataPath + ".tmp";
+            _metadataCsvTempPath = MetadataCsvPath + ".tmp";
+            _metadataJsonTempPath = MetadataJsonPath + ".tmp";
 
-            // Opening can fail (permissions, a full disk) and writing the header can fail
-            // (a disconnected drive). Either way a half-created pair must not survive: the
-            // constructor is the last place that can know both temp names.
             StreamWriter? writer = null;
             StreamWriter? attributeWriter = null;
+            StreamWriter? customDataWriter = null;
             try
             {
                 writer = Open(_tempPath);
                 attributeWriter = Open(_attributeTempPath);
 
-                // Every per-drawing file is standalone; the merge drops the header from all
-                // but the first, so a single _rows file is still a valid CSV on its own.
                 writer.WriteLine(_formatter.Header);
                 attributeWriter.WriteLine(_attributeFormatter.Header);
+
+                if (options.EmitCustomData)
+                {
+                    customDataWriter = Open(_customDataTempPath);
+                    customDataWriter.WriteLine(_customDataFormatter.Header);
+                }
             }
             catch
             {
                 TryDispose(writer);
                 TryDispose(attributeWriter);
-                TryDeleteFile(_tempPath);
-                TryDeleteFile(_attributeTempPath);
+                TryDispose(customDataWriter);
+                DeleteAllTempFiles();
                 throw;
             }
 
             _writer = writer;
             _attributeWriter = attributeWriter;
+            _customDataWriter = customDataWriter;
         }
 
         /// <summary>The published entity path. It does not exist until <see cref="Complete"/>.</summary>
@@ -88,6 +115,14 @@ namespace AEC_Batch_Data_Haravester.Output
 
         /// <summary>The published attribute path. It does not exist until <see cref="Complete"/>.</summary>
         public string AttributePath { get; }
+
+        public string TablePath { get; }
+
+        public string CustomDataPath { get; }
+
+        public string MetadataCsvPath { get; }
+
+        public string MetadataJsonPath { get; }
 
         public void Write(IReadOnlyList<HarvestRow> rows)
         {
@@ -105,10 +140,56 @@ namespace AEC_Batch_Data_Haravester.Output
             }
         }
 
+        public void WriteTableCells(IReadOnlyList<HarvestTableCellRow> rows)
+        {
+            if (rows.Count == 0)
+            {
+                return;
+            }
+
+            if (_tableWriter is null)
+            {
+                _tableWriter = Open(_tableTempPath);
+                _tableWriter.WriteLine(_tableCellFormatter.Header);
+            }
+
+            foreach (HarvestTableCellRow row in rows)
+            {
+                _tableWriter.WriteLine(_tableCellFormatter.Row(row));
+            }
+        }
+
+        public void WriteCustomData(IReadOnlyList<HarvestCustomDataRow> rows)
+        {
+            if (!_options.EmitCustomData || rows.Count == 0)
+            {
+                return;
+            }
+
+            if (_customDataWriter is null)
+            {
+                _customDataWriter = Open(_customDataTempPath);
+                _customDataWriter.WriteLine(_customDataFormatter.Header);
+            }
+
+            foreach (HarvestCustomDataRow row in rows)
+            {
+                _customDataWriter.WriteLine(_customDataFormatter.Row(row));
+            }
+        }
+
+        public void WriteMetadata(DrawingMetadata metadata)
+        {
+            if (_options.EmitMetadata)
+            {
+                _metadata = metadata;
+            }
+        }
+
         public void Complete()
         {
-            // Idempotent: a caller that completes twice (a supervisor retry, a finally
-            // block) must not fail on temp files that no longer exist.
+            // Idempotent: a caller that completes twice must not fail on temp files that
+            // have already been moved.
             if (_completed)
             {
                 return;
@@ -116,20 +197,76 @@ namespace AEC_Batch_Data_Haravester.Output
 
             _writer.Dispose();
             _attributeWriter.Dispose();
+            _tableWriter?.Dispose();
+            _customDataWriter?.Dispose();
 
-            // Overwrite is deliberate: a re-run of a drawing must replace its previous
-            // result, not fail because one is already there.
-            File.Move(_tempPath, Path, overwrite: true);
-
+            var published = new List<string>(6);
             try
             {
+                File.Move(_tempPath, Path, overwrite: true);
+                published.Add(Path);
+
                 File.Move(_attributeTempPath, AttributePath, overwrite: true);
+                published.Add(AttributePath);
+
+                if (_tableWriter is not null)
+                {
+                    File.Move(_tableTempPath, TablePath, overwrite: true);
+                    published.Add(TablePath);
+                }
+                else
+                {
+                    TryDeleteFile(TablePath);
+                }
+
+                if (_customDataWriter is not null)
+                {
+                    File.Move(_customDataTempPath, CustomDataPath, overwrite: true);
+                    published.Add(CustomDataPath);
+                }
+                else
+                {
+                    TryDeleteFile(CustomDataPath);
+                }
+
+                if (_options.EmitMetadata && _metadata is not null)
+                {
+                    using (StreamWriter metaWriter = Open(_metadataCsvTempPath))
+                    {
+                        metaWriter.WriteLine(_metadataFormatter.Header);
+                        metaWriter.WriteLine(_metadataFormatter.Row(_metadata));
+                    }
+
+                    File.Move(_metadataCsvTempPath, MetadataCsvPath, overwrite: true);
+                    published.Add(MetadataCsvPath);
+
+                    File.WriteAllText(
+                        _metadataJsonTempPath,
+                        MetadataJsonWriter.SerializeStandalone(_metadata),
+                        new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                    File.Move(_metadataJsonTempPath, MetadataJsonPath, overwrite: true);
+                    published.Add(MetadataJsonPath);
+                }
+                else
+                {
+                    TryDeleteFile(MetadataCsvPath);
+                    TryDeleteFile(MetadataJsonPath);
+                }
+
+                if (!_options.EmitJson)
+                {
+                    TryDeleteFile(System.IO.Path.Combine(_options.RowsFolder, _options.Key + ".json"));
+                }
             }
             catch
             {
-                // Never publish half a pair. The entity file alone would look like a
-                // complete drawing to a merge that checks existence rather than the .ok.
-                TryDeleteFile(Path);
+                // Never leave half-published output from a partial move sequence.
+                foreach (string target in published)
+                {
+                    TryDeleteFile(target);
+                }
+
+                DeleteAllTempFiles();
                 throw;
             }
 
@@ -143,19 +280,27 @@ namespace AEC_Batch_Data_Haravester.Output
                 return;
             }
 
-            // Not completed: the drawing failed, so delete the partial files instead of
-            // leaving something a later merge could pick up. A hard kill skips this, which
-            // is why the merge only reads published .csv files and only trusts .ok.
             TryDispose(_writer);
             TryDispose(_attributeWriter);
-            TryDeleteFile(_tempPath);
-            TryDeleteFile(_attributeTempPath);
+            TryDispose(_tableWriter);
+            TryDispose(_customDataWriter);
+            DeleteAllTempFiles();
         }
 
         private StreamWriter Open(string path)
         {
             return new StreamWriter(
                 path, append: false, encoding: _encoding, bufferSize: BufferSize);
+        }
+
+        private void DeleteAllTempFiles()
+        {
+            TryDeleteFile(_tempPath);
+            TryDeleteFile(_attributeTempPath);
+            TryDeleteFile(_tableTempPath);
+            TryDeleteFile(_customDataTempPath);
+            TryDeleteFile(_metadataCsvTempPath);
+            TryDeleteFile(_metadataJsonTempPath);
         }
 
         private static void TryDispose(StreamWriter? writer)

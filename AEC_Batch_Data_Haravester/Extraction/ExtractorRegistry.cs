@@ -41,7 +41,9 @@ namespace AEC_Batch_Data_Haravester.Extraction
                 new MTextExtractor(),
                 new SolidExtractor(),
                 new HatchExtractor(),
-                new CurveExtractor()
+                new CurveExtractor(),
+                new DimensionExtractor(),
+                new TableExtractor()
             });
         }
 

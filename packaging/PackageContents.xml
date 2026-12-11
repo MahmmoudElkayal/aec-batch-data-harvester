@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ApplicationPackage SchemaVersion="1.0"
+                    AutodeskProduct="AutoCAD"
+                    Name="AEC Batch Data Harvester"
+                    Description="Headless and interactive AutoCAD 2026 DWG BOM, attribute, table, metadata, and XData extractor."
+                    AppVersion="1.0.0"
+                    ProductCode="{E7C94A4D-7F5D-4B52-B1D6-3D9A6B5C1E01}"
+                    UpgradeCode="{9A5E08F4-89A1-4F31-9B11-7D0D25E3F902}">
+  <CompanyDetails Name="MahmmoudElkayal" Url="https://github.com/MahmmoudElkayal/aec-batch-data-harvester" />
+  <RuntimeRequirements OS="Win64" Platform="AutoCAD*|AutoCADCore" SeriesMin="R25.1" SeriesMax="R25.1" />
+  <Components Description="AutoCAD 2026 .NET 10 Plug-in">
+    <RuntimeRequirements OS="Win64" Platform="AutoCAD*|AutoCADCore" SeriesMin="R25.1" SeriesMax="R25.1" />
+    <ComponentEntry AppName="AEC_Batch_Data_Haravester"
+                    Version="1.0.0"
+                    ModuleName="./Contents/2026/AEC_Batch_Data_Haravester.dll"
+                    AppDescription="AEC Batch Data Harvester Core Console and Desktop commands"
+                    LoadOnCommandInvocation="True">
+      <Commands GroupName="AEC_HARVEST">
+        <Command Local="Extract_BOM" Global="Extract_BOM" />
+        <Command Local="HarvestBatch" Global="HarvestBatch" />
+      </Commands>
+    </ComponentEntry>
+  </Components>
+</ApplicationPackage>

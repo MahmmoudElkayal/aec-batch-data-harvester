@@ -62,21 +62,41 @@ namespace AEC_Batch_Data_Haravester.Output
 
         public string Row(HarvestRow row)
         {
+            return FormatRow(row, Columns, _excelSafe);
+        }
+
+        internal static string FormatRow<T>(
+            T item,
+            (string Header, Func<T, string> Get, bool Text)[] columns,
+            bool excelSafe)
+        {
             // One pass, one builder. Enumerable.Select plus string.Join allocated an
             // iterator, a string per cell and an array per row; on a large drawing that is
             // millions of short-lived objects for no extra clarity.
             var sb = new StringBuilder(256);
-            for (int i = 0; i < Columns.Length; i++)
+            for (int i = 0; i < columns.Length; i++)
             {
                 if (i > 0)
                 {
                     sb.Append(',');
                 }
 
-                sb.Append(Cell(Columns[i].Get(row), Columns[i].Text));
+                sb.Append(FormatCell(columns[i].Get(item), columns[i].Text, excelSafe));
             }
 
             return sb.ToString();
+        }
+
+        internal static string JoinHeaders<T>(
+            (string Header, Func<T, string> Get, bool Text)[] columns)
+        {
+            return string.Join(",", columns.Select(c => c.Header));
+        }
+
+        internal static string[] ExtractColumnNames<T>(
+            (string Header, Func<T, string> Get, bool Text)[] columns)
+        {
+            return columns.Select(c => c.Header).ToArray();
         }
 
         /// <summary>Column names, for tests and documentation.</summary>
@@ -214,7 +234,7 @@ namespace AEC_Batch_Data_Haravester.Output
             return value;
         }
 
-        private string Cell(string value, bool text)
+        internal static string FormatCell(string value, bool text, bool excelSafe)
         {
             if (!text)
             {
@@ -224,7 +244,7 @@ namespace AEC_Batch_Data_Haravester.Output
             // Flatten before guarding so a value whose newline was hiding the first
             // character is guarded on the character a reader will actually see first.
             string flattened = Flatten(value);
-            return Escape(_excelSafe ? ExcelGuard(flattened) : flattened);
+            return Escape(excelSafe ? ExcelGuard(flattened) : flattened);
         }
     }
 }

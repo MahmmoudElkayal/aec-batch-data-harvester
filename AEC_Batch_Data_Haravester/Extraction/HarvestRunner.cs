@@ -47,9 +47,15 @@ namespace AEC_Batch_Data_Haravester.Extraction
                 var formatter = new CsvFormatter(options.ExcelSafe);
                 var attributeFormatter = new AttributeCsvFormatter(options.ExcelSafe);
 
-                using var sink = new CsvRowSink(options, formatter, attributeFormatter);
+                using IRowSink sink = CreateSink(options, formatter, attributeFormatter);
 
-                HarvestResult result = new DrawingScanner(Registry, Resolver, options.IncludeNestedBlocks)
+                HarvestResult result = new DrawingScanner(
+                        Registry,
+                        Resolver,
+                        options.IncludeNestedBlocks,
+                        options.Filter,
+                        emitMetadata: options.EmitMetadata || options.EmitJson,
+                        emitCustomData: options.EmitCustomData)
                     .Scan(db, drawingName, sink);
 
                 sink.Complete();
@@ -95,6 +101,15 @@ namespace AEC_Batch_Data_Haravester.Extraction
                     ex.ToString(),
                     stopwatch.ElapsedMilliseconds);
             }
+        }
+
+        internal static IRowSink CreateSink(
+            HarvestOptions options, CsvFormatter formatter, AttributeCsvFormatter attributeFormatter)
+        {
+            var csvSink = new CsvRowSink(options, formatter, attributeFormatter);
+            return options.EmitJson
+                ? new CompositeRowSink(csvSink, new JsonRowSink(options))
+                : csvSink;
         }
 
         /// <summary>

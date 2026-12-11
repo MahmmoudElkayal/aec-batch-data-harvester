@@ -16,6 +16,9 @@ namespace AEC_Batch_Data_Haravester.Core
     /// semantics. The supervisor refuses verdicts from another version, so those drawings
     /// are harvested again instead of being trusted.
     ///
+    /// Version 6: Dimension and Table extractors, table cell rows, opt-in JSON/NDJSON
+    ///            output, drawing metadata, XData/Xrecord custom data, and declarative
+    ///            configuration filtering.
     /// Version 5: circle area, aligned DBText coordinates, evaluated dynamic-block
     ///            traversal, layer-0 inheritance, MInsertBlock expansion, and plain-text
     ///            multi-line attributes.
@@ -26,7 +29,7 @@ namespace AEC_Batch_Data_Haravester.Core
     /// </summary>
     public static class HarvestSchema
     {
-        public const int Version = 5;
+        public const int Version = 6;
 
         /// <summary>
         /// The assembly's informational version with the source-revision suffix removed:
