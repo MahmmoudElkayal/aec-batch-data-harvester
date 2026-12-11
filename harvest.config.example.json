@@ -1,0 +1,15 @@
+{
+  // Declarative configuration for aec-harvest and RunPipeline (AEC_HARVEST_CONFIG).
+  // Explicit environment variables (for example AEC_HARVEST_NESTED=1) override booleans set here.
+  "includeEntityTypes": [],
+  "excludeEntityTypes": [],
+  "includeLayers": [],
+  "excludeLayers": [],
+  "includePaperSpace": true,
+  "nested": false,
+  "excelSafe": false,
+  "utf8Bom": false,
+  "json": false,
+  "metadata": false,
+  "xdata": false
+}

@@ -39,6 +39,8 @@ namespace Harvest.Checks
             ChunkFileChecks();
             SchemaChecks();
             SinkAndReporterChecks();
+            ConfigAndFilterChecks();
+            ExtendedFormattersAndJsonChecks();
 
             Console.WriteLine();
             Console.WriteLine($"passed: {_passed}   failed: {_failed}");
@@ -417,6 +419,26 @@ namespace Harvest.Checks
 
                 HarvestOptions trimmed = HarvestOptions.FromKey("  Plan-12345678  ");
                 return Expect(trimmed.Key == "Plan-12345678", "key should be trimmed");
+            });
+
+            Check("HarvestKey.Compute matches build-manifest rules across platforms", () =>
+            {
+                string assembly = HarvestKey.Compute("Assembly Sample.dwg");
+                string aWin = HarvestKey.Compute(@"FolderA\Plan.dwg");
+                string aSlash = HarvestKey.Compute("FolderA/Plan.dwg");
+                string bWin = HarvestKey.Compute(@"FolderB\Plan.dwg");
+                string hashNamed = HarvestKey.Compute("#12 Rev A.dwg");
+                string reserved = HarvestKey.Compute("CON.dwg");
+                string longName = HarvestKey.Compute(new string('x', 120) + ".dwg");
+                string blankStem = HarvestKey.Compute(".dwg");
+
+                return Expect(assembly == "Assembly Sample-f65fe327", "Assembly Sample key was " + assembly)
+                    ?? Expect(aWin == aSlash, "slash normalization mismatch")
+                    ?? Expect(aWin != bWin, "folder disambiguation failed")
+                    ?? Expect(hashNamed.StartsWith("_#12 Rev A-", StringComparison.Ordinal), "hash prefix: " + hashNamed)
+                    ?? Expect(HarvestKey.TryValidate(reserved, out _, out _), "reserved key must validate: " + reserved)
+                    ?? Expect(longName.Length <= 49, "long key exceeded cap: " + longName.Length)
+                    ?? Expect(blankStem.StartsWith("drawing-", StringComparison.Ordinal), "blank stem fallback: " + blankStem);
             });
         }
 
@@ -1055,6 +1077,224 @@ namespace Harvest.Checks
                     {
                         Directory.Delete(tempRoot, recursive: true);
                     }
+                }
+            });
+        }
+
+        // ----------------------------------------------------- config and filters
+
+        private static void ConfigAndFilterChecks()
+        {
+            Section("config and filter");
+
+            Check("HarvestConfig parses comments, trailing commas and trims filters", () =>
+            {
+                HarvestConfig cfg = HarvestConfig.Parse(@"
+                    {
+                      // allow comments and trailing commas
+                      ""includeEntityTypes"": ["" Line "", ""circle""],
+                      ""excludeLayers"": [""DEFPOINTS""],
+                      ""includePaperSpace"": false,
+                      ""json"": true,
+                    }");
+
+                return Expect(cfg.IncludeEntityTypes.SequenceEqual(new[] { "Line", "circle" }), "includeEntityTypes")
+                    ?? Expect(cfg.ExcludeLayers.SequenceEqual(new[] { "DEFPOINTS" }), "excludeLayers")
+                    ?? Expect(!cfg.IncludePaperSpace, "includePaperSpace")
+                    ?? Expect(cfg.Json == true, "json");
+            });
+
+            Check("HarvestConfig rejects empty, null, bad JSON and missing files", () =>
+            {
+                Throws<InvalidOperationException>(() => HarvestConfig.Parse(""));
+                Throws<InvalidOperationException>(() => HarvestConfig.Parse("null"));
+                Throws<InvalidOperationException>(() => HarvestConfig.Parse("{bad"));
+                Throws<FileNotFoundException>(() => HarvestConfig.LoadFile(
+                    Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".json")));
+                return null;
+            });
+
+            Check("HarvestFilter evaluates entity type and layer rules case-insensitively", () =>
+            {
+                HarvestConfig cfg = HarvestConfig.Parse(@"{
+                    ""includeEntityTypes"": [""line"", ""dimension""],
+                    ""excludeEntityTypes"": [""Dimension""],
+                    ""includeLayers"": [""walls""],
+                    ""excludeLayers"": [""WALLS-HIDE""]
+                }");
+                HarvestFilter filter = HarvestFilter.FromConfig(cfg);
+
+                var match = new HarvestRow("d.dwg", "Model", "Line", "", "", "WALLS", "1", 0, 0, 0, 1, null, "Inches", 1);
+                var wrongType = match with { EntityType = "Dimension" };
+                var wrongLayer = match with { Layer = "0" };
+
+                return Expect(filter.Matches(match), "matching Line on WALLS")
+                    ?? Expect(!filter.Matches(wrongType), "excluded Dimension")
+                    ?? Expect(!filter.Matches(wrongLayer), "layer outside includeLayers");
+            });
+
+            Check("HarvestOptions.ResolveProcessSettings loads config and applies env override precedence", () =>
+            {
+                string tempRoot = Path.Combine(
+                    Path.GetTempPath(), "aec-cfg-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                string? prevCfg = Environment.GetEnvironmentVariable(HarvestOptions.ConfigVariable);
+                string? prevNested = Environment.GetEnvironmentVariable(HarvestOptions.NestedBlocksVariable);
+                string? prevJson = Environment.GetEnvironmentVariable(HarvestOptions.JsonVariable);
+
+                try
+                {
+                    Directory.CreateDirectory(tempRoot);
+                    string cfgPath = Path.Combine(tempRoot, "harvest.config.json");
+                    File.WriteAllText(cfgPath, "{\"nested\":true,\"json\":true,\"metadata\":true,\"xdata\":true}");
+
+                    Environment.SetEnvironmentVariable(HarvestOptions.ConfigVariable, cfgPath);
+                    Environment.SetEnvironmentVariable(HarvestOptions.NestedBlocksVariable, "0");
+                    Environment.SetEnvironmentVariable(HarvestOptions.JsonVariable, null);
+
+                    HarvestProcessSettings settings = HarvestOptions.ResolveProcessSettings();
+                    return Expect(!settings.IncludeNestedBlocks, "explicit env 0 overrides config true")
+                        ?? Expect(settings.EmitJson, "unset env inherits config json=true")
+                        ?? Expect(settings.EmitMetadata, "config metadata=true")
+                        ?? Expect(settings.EmitCustomData, "config xdata=true");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable(HarvestOptions.ConfigVariable, prevCfg);
+                    Environment.SetEnvironmentVariable(HarvestOptions.NestedBlocksVariable, prevNested);
+                    Environment.SetEnvironmentVariable(HarvestOptions.JsonVariable, prevJson);
+                    if (Directory.Exists(tempRoot)) { Directory.Delete(tempRoot, recursive: true); }
+                }
+            });
+        }
+
+        // ------------------------------------------- v1.0 formatters & JSON sink
+
+        private static void ExtendedFormattersAndJsonChecks()
+        {
+            Section("extended formatters and JSON sink");
+
+            Check("HarvestSchema targets Schema 6 and ToolVersion 1.0.0", () =>
+                Expect(HarvestSchema.Version == 6, "schema " + HarvestSchema.Version)
+                ?? Expect(HarvestSchema.ToolVersion == "1.0.0", "tool " + HarvestSchema.ToolVersion)
+                ?? Expect(Enum.GetNames<EntityKind>().Length == 12, "12 EntityKind values"));
+
+            Check("TableCellCsvFormatter, CustomDataCsvFormatter and MetadataCsvFormatter validate schemas", () =>
+            {
+                string[] tableCols = TableCellCsvFormatter.ColumnNames();
+                string[] xdataCols = CustomDataCsvFormatter.ColumnNames();
+                string[] metaCols = MetadataCsvFormatter.ColumnNames();
+
+                var tf = new TableCellCsvFormatter(excelSafe: true);
+                string[] tfFields = SplitCsv(tf.Row(new HarvestTableCellRow("d.dwg", "A1", "", 2, 3, "=SUM(1)\r\nnext", true)));
+
+                var xf = new CustomDataCsvFormatter(excelSafe: true);
+                string[] xfFields = SplitCsv(xf.Row(new HarvestCustomDataRow("d.dwg", "A1", "", "XData", "-APP", 0, 1000, "+val")));
+
+                var mf = new MetadataCsvFormatter();
+                var meta = new DrawingMetadata(
+                    "d.dwg", "d.dwg", "Millimeters", 4, "AC1032", "Title", "Sub", "Auth", "Kw", "Cmt",
+                    "User", "1", "", 0.0, 0.0, 0.0, double.NaN, 10.0, 0.0,
+                    new Dictionary<string, string>(), Array.Empty<LayerInfo>(),
+                    new[] { "Model" }, new[] { "Standard" }, new[] { "ISO-25" });
+                string[] mfFields = SplitCsv(mf.Row(meta));
+
+                return Expect(tableCols.Distinct(StringComparer.Ordinal).Count() == 7, "7 table columns")
+                    ?? Expect(xdataCols.Distinct(StringComparer.Ordinal).Count() == 8, "8 xdata columns")
+                    ?? Expect(metaCols.Distinct(StringComparer.Ordinal).Count() == 17, "17 metadata columns")
+                    ?? Expect(tfFields[3] == "2" && tfFields[4] == "3" && tfFields[5] == "'=SUM(1)\\nnext" && tfFields[6] == "1", "table row formatting")
+                    ?? Expect(xfFields[4] == "'-APP" && xfFields[6] == "1000" && xfFields[7] == "'+val", "xdata formatting")
+                    ?? Expect(mfFields[9] == "0" && mfFields[10] == "1" && mfFields[15] == string.Empty && mfFields[16] == "10.000", "metadata row");
+            });
+
+            Check("JsonRowSink and CompositeRowSink write single-line UTF-8 JSON and clean optional side files", () =>
+            {
+                string tempRoot = Path.Combine(
+                    Path.GetTempPath(), "aec-json-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                string? previousOut = Environment.GetEnvironmentVariable(HarvestOptions.OutputFolderVariable);
+                string? prevJson = Environment.GetEnvironmentVariable(HarvestOptions.JsonVariable);
+                string? prevMeta = Environment.GetEnvironmentVariable(HarvestOptions.MetadataVariable);
+                string? prevXData = Environment.GetEnvironmentVariable(HarvestOptions.XDataVariable);
+
+                try
+                {
+                    Environment.SetEnvironmentVariable(HarvestOptions.OutputFolderVariable, Path.Combine(tempRoot, "Output"));
+                    Environment.SetEnvironmentVariable(HarvestOptions.JsonVariable, "1");
+                    Environment.SetEnvironmentVariable(HarvestOptions.MetadataVariable, "1");
+                    Environment.SetEnvironmentVariable(HarvestOptions.XDataVariable, "1");
+
+                    HarvestProcessSettings s1 = HarvestOptions.ResolveProcessSettings();
+                    HarvestOptions opts1 = HarvestOptions.FromKey("JsonTest-12345678", s1);
+                    var meta = new DrawingMetadata(
+                        "d.dwg", "C:\\d.dwg", "Millimeters", 4, "AC1032", "T", "", "", "", "", "", "", "",
+                        0, 0, 0, 10, 10, 0, new Dictionary<string, string> { ["Project"] = "P1" },
+                        new[] { new LayerInfo("0", false, false, false, true, "7", "Continuous", "") },
+                        new[] { "Model" }, new[] { "Standard" }, new[] { "Standard" });
+
+                    using (var composite = new CompositeRowSink(
+                        new CsvRowSink(opts1, new CsvFormatter(), new AttributeCsvFormatter()),
+                        new JsonRowSink(opts1)))
+                    {
+                        composite.Write(new[]
+                        {
+                            new HarvestRow("d.dwg", "Model", "Table", "Sched (2x2)", "", "0", "T1", 1, 2, 0, null, double.NaN, "Millimeters", 4)
+                        });
+                        composite.WriteTableCells(new[]
+                        {
+                            new HarvestTableCellRow("d.dwg", "T1", "", 0, 0, "Sched", false)
+                        });
+                        composite.WriteCustomData(new[]
+                        {
+                            new HarvestCustomDataRow("d.dwg", "T1", "", "XData", "APP", 0, 1000, "v1")
+                        });
+                        composite.WriteMetadata(meta);
+                        composite.SetSummary(new HarvestResult(1, 0, 0, "Millimeters", 4, null, 1, 1, meta));
+                        composite.Complete();
+                        composite.Complete();
+                    }
+
+                    string jsonPath = Path.Combine(opts1.RowsFolder, opts1.Key + ".json");
+                    byte[] rawJson = File.ReadAllBytes(jsonPath);
+                    string jsonText = System.Text.Encoding.UTF8.GetString(rawJson);
+                    bool hasBom = rawJson.Length >= 3 && rawJson[0] == 0xEF && rawJson[1] == 0xBB && rawJson[2] == 0xBF;
+
+                    using JsonDocument doc = Parse(jsonText);
+                    JsonElement root = doc.RootElement;
+                    string? err = Expect(!hasBom, "json must not carry UTF-8 BOM")
+                        ?? Expect(jsonText.IndexOfAny(new[] { '\r', '\n' }) < 0, "json must stay single line")
+                        ?? Expect(root.GetProperty("schema").GetInt32() == 6, "json schema")
+                        ?? Expect(root.GetProperty("entities")[0].GetProperty("area").ValueKind == JsonValueKind.Null, "NaN maps to JSON null")
+                        ?? Expect(root.GetProperty("tableCells").GetArrayLength() == 1, "tableCells")
+                        ?? Expect(root.GetProperty("customData").GetArrayLength() == 1, "customData")
+                        ?? Expect(root.GetProperty("metadata").GetProperty("customProperties").GetProperty("Project").GetString() == "P1", "metadata")
+                        ?? Expect(File.Exists(Path.Combine(opts1.RowsFolder, opts1.Key + ".tables.csv")), "tables.csv created")
+                        ?? Expect(File.Exists(Path.Combine(opts1.RowsFolder, opts1.Key + ".xdata.csv")), "xdata.csv created")
+                        ?? Expect(File.Exists(Path.Combine(opts1.RowsFolder, opts1.Key + ".metadata.csv")), "metadata.csv created")
+                        ?? Expect(File.Exists(Path.Combine(opts1.RowsFolder, opts1.Key + ".metadata.json")), "metadata.json created");
+                    if (err is not null) { return err; }
+
+                    // Re-run with defaults off and 0 table cells: stale optional files must be removed
+                    Environment.SetEnvironmentVariable(HarvestOptions.JsonVariable, null);
+                    Environment.SetEnvironmentVariable(HarvestOptions.MetadataVariable, null);
+                    Environment.SetEnvironmentVariable(HarvestOptions.XDataVariable, null);
+                    HarvestOptions opts2 = HarvestOptions.FromKey("JsonTest-12345678", HarvestOptions.ResolveProcessSettings());
+                    using (var csvOnly = new CsvRowSink(opts2, new CsvFormatter(), new AttributeCsvFormatter()))
+                    {
+                        csvOnly.Complete();
+                    }
+
+                    return Expect(!File.Exists(jsonPath), "stale .json removed when disabled")
+                        ?? Expect(!File.Exists(Path.Combine(opts2.RowsFolder, opts2.Key + ".tables.csv")), "stale .tables.csv removed")
+                        ?? Expect(!File.Exists(Path.Combine(opts2.RowsFolder, opts2.Key + ".xdata.csv")), "stale .xdata.csv removed")
+                        ?? Expect(!File.Exists(Path.Combine(opts2.RowsFolder, opts2.Key + ".metadata.csv")), "stale .metadata.csv removed")
+                        ?? Expect(!File.Exists(Path.Combine(opts2.RowsFolder, opts2.Key + ".metadata.json")), "stale .metadata.json removed");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable(HarvestOptions.OutputFolderVariable, previousOut);
+                    Environment.SetEnvironmentVariable(HarvestOptions.JsonVariable, prevJson);
+                    Environment.SetEnvironmentVariable(HarvestOptions.MetadataVariable, prevMeta);
+                    Environment.SetEnvironmentVariable(HarvestOptions.XDataVariable, prevXData);
+                    if (Directory.Exists(tempRoot)) { Directory.Delete(tempRoot, recursive: true); }
                 }
             });
         }

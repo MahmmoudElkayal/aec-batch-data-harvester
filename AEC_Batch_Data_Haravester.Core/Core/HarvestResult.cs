@@ -26,7 +26,10 @@ namespace AEC_Batch_Data_Haravester.Core
             int skipped,
             string unit = "",
             int unitCode = 0,
-            IReadOnlyDictionary<string, int>? unsupported = null)
+            IReadOnlyDictionary<string, int>? unsupported = null,
+            int tableCellsWritten = 0,
+            int customDataWritten = 0,
+            DrawingMetadata? metadata = null)
         {
             RowsWritten = rowsWritten;
             AttributesWritten = attributesWritten;
@@ -34,6 +37,9 @@ namespace AEC_Batch_Data_Haravester.Core
             Unit = unit ?? string.Empty;
             UnitCode = unitCode;
             Unsupported = Freeze(unsupported);
+            TableCellsWritten = tableCellsWritten;
+            CustomDataWritten = customDataWritten;
+            Metadata = metadata;
         }
 
         public int RowsWritten { get; }
@@ -47,6 +53,12 @@ namespace AEC_Batch_Data_Haravester.Core
         public int UnitCode { get; }
 
         public IReadOnlyDictionary<string, int>? Unsupported { get; }
+
+        public int TableCellsWritten { get; }
+
+        public int CustomDataWritten { get; }
+
+        public DrawingMetadata? Metadata { get; }
 
         public int UnsupportedTotal
         {

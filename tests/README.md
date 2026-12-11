@@ -42,7 +42,7 @@ tests\Harvest.Checks\bin\Release\net10.0\Harvest.Checks.exe
 ```
 
 Exit code `0` = every check passed, `1` = at least one failed. Each failure prints what was
-expected and what happened. 62 checks today.
+expected and what happened. 70 checks today.
 
 What it covers:
 
@@ -55,13 +55,14 @@ What it covers:
 | Numbers | invariant culture, three decimals, `NaN`/`Infinity` render empty and `-0.0` normalizes |
 | Excel guard | prefixes `= + - @` and tab (even after leading whitespace), is off by default, and never touches a numeric column |
 | Environment switches | on only for the exact value `1`; `"true"` stays off; process settings parsed once |
-| Status keys | read verbatim; a missing or blank key throws; unusable, traversal, control-char and reserved device names rejected centrally |
+| Status keys | read verbatim; a missing or blank key throws; unusable, traversal, control-char and reserved device names rejected centrally; `HarvestKey.Compute` matches `build-manifest.ps1` cross-platform |
 | Batch manifest | `key\|path` parsing, UTF-8 BOM strip, duplicate key & duplicate path rejection, reserved/control-char/path-component rules |
 | Timeout verdict | marker selects the blamed drawing; a reported drawing is never blamed |
 | Batch summary | counts and per-drawing engine time parse; an empty chunk has no divide by zero |
 | Parallel chunk files | chunk id suffixes verdict/marker/summary files and sanitises/caps long ids |
-| Schema | header names unique and non-blank; a row's field count equals the header's; area & nested provenance formatted cleanly; values land in the right columns; the attribute schema is the documented long format |
-| Sink and status files | `ExcelSafe` flows from options through formatter to `CsvRowSink`; `Complete()` is idempotent; incomplete sink disposes temp files cleanly; `FileStatusReporter` writes `.rows` before `.ok`, cleans stale verdicts on `Failure`, and `Clear` removes all |
+| Config and filter | `HarvestConfig.Parse`/`LoadFile` JSONC parsing and error handling; `HarvestFilter` case-insensitive type/layer/paper-space filtering; env-var override precedence |
+| Schema & formatters | header names unique and non-blank across entities, attributes, tables (`TableCellCsvFormatter`), custom data (`CustomDataCsvFormatter`), and metadata (`MetadataCsvFormatter`); schema 6 / version `1.0.0` |
+| Sink and status files | `ExcelSafe` flows through `CsvRowSink`; `JsonRowSink` & `CompositeRowSink` emit single-line BOM-less UTF-8 JSON with `NaN` as `null` and clean stale optional files; `Complete()` is idempotent; incomplete sink disposes temp files cleanly; `FileStatusReporter` writes `.rows` before `.ok`, cleans stale verdicts on `Failure`, and `Clear` removes all |
 
 The schema checks are the point of the folder: a column added to the header but not to the
 row (or the reverse) is a silent schema break that no drawing will complain about.
@@ -72,7 +73,7 @@ row (or the reverse) is a silent schema break that no drawing will complain abou
 tests\Harvest.Checks\bin\Release\net10.0\Harvest.Checks.exe --self-test
 ```
 
-Runs one deliberately failing check and confirms it is reported. Without this, "62 passed"
+Runs one deliberately failing check and confirms it is reported. Without this, "70 passed"
 could equally mean the checks never ran.
 
 ---
@@ -87,8 +88,9 @@ state, and exit non-zero on the first failed assertion.
 | `tools/test-batch-engine.ps1` | many drawings per process; golden parity; `.fail` isolation; resume re-runs nothing finished; a timed-out chunk is killed and blamed on the right drawing; recovery restores the baseline |
 | `tools/test-batch-integrity.ps1` | two identical runs produce identical bytes; two `Plan.dwg` files stay separate; reserved names are refused; keys are stable when a drawing is added; a killed run publishes nothing partial; a row file without `.ok` is not merged - asserted directly for both file families |
 | `tools/test-failure-paths.ps1` | a truncated DWG is one `.fail` with the full trace; an unwritable output folder fails every drawing and says why; the clean run recovers with no stale failure files |
-| `tools/test-coverage.ps1` | row counts match the census per drawing and type; 219 attributes on 144 references with the probe values intact; every attribute handle resolves; paper space, non-uniform scale, `Circle` `Area`, layer-0 inheritance and `AEC_HARVEST_EXCEL_SAFE=1` are proved with synthetic fixtures; every `EntityKind` has exactly one extractor and one registration |
+| `tools/test-coverage.ps1` | row counts match the census per drawing and type; 219 attributes on 144 references; attribute handle resolution; paper space, non-uniform scale, `Circle` `Area`, layer-0 inheritance, `Dimension`, `Table`, JSON/metadata/XData, declarative config filter, dynamic blocks, `aec-harvest` CLI golden parity; every `EntityKind` has one extractor and one registration |
 | `tools/build-manifest.ps1 -SelfTest` | key generation/escaping (`#`-prefix and illegal characters), determinism across `-Root .` vs absolute paths, duplicate filename disambiguation, reparse-point safety |
-| `tools/merge-rows.ps1 -SelfTest` | manifest-scoped merging, unreferenced `_rows` exclusion, CRLF output without BOM, blank/incomplete file failure, Windows PS 5.1 atomic replace parity |
+| `tools/merge-rows.ps1 -SelfTest` | manifest-scoped merging, `.tables.csv` and `.json` -> `Extracted_BOM.ndjson` merging, unreferenced `_rows` exclusion, CRLF output without BOM, header mismatch atomicity |
+| `tools/build-bundle.ps1 -SelfTest` | `.bundle` packaging layout, `PackageContents.xml` validation, version parity, and rejection of Autodesk SDK assemblies |
 
 They are intentionally sequential: they share `Output\` and `Input_DWGs\`.

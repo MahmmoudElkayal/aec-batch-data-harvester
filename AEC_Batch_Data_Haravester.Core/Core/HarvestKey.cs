@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace AEC_Batch_Data_Haravester.Core
 {
@@ -37,6 +39,65 @@ namespace AEC_Batch_Data_Haravester.Core
             { '/', '\\', ':', '*', '?', '"', '<', '>', '|' };
 
         private static readonly char[] HostIllegalCharacters = Path.GetInvalidFileNameChars();
+
+        /// <summary>
+        /// Derives the deterministic, file-system-safe batch key for a drawing path relative
+        /// to <c>Input_DWGs</c>, matching <c>tools\build-manifest.ps1</c>: sanitized stem
+        /// (at most 40 characters) followed by <c>-</c> and the first 8 lowercase hex digits
+        /// of the SHA-256 of the lower-cased normalized relative path.
+        /// </summary>
+        public static string Compute(string relativePath)
+        {
+            if (relativePath is null)
+            {
+                throw new ArgumentNullException(nameof(relativePath));
+            }
+
+            string normalized = relativePath.Replace('/', '\\').TrimStart('\\');
+            int lastSeparator = normalized.LastIndexOf('\\');
+            string leaf = lastSeparator >= 0 ? normalized.Substring(lastSeparator + 1) : normalized;
+
+            string rawStem = Path.GetFileNameWithoutExtension(leaf) ?? string.Empty;
+            var clean = new StringBuilder(rawStem.Length + 1);
+            foreach (char c in rawStem)
+            {
+                if (c < ' '
+                    || Array.IndexOf(WindowsIllegalCharacters, c) >= 0
+                    || Array.IndexOf(HostIllegalCharacters, c) >= 0)
+                {
+                    clean.Append('_');
+                }
+                else
+                {
+                    clean.Append(c);
+                }
+            }
+
+            string stem = clean.ToString().TrimEnd('.', ' ');
+            if (string.IsNullOrWhiteSpace(stem))
+            {
+                stem = "drawing";
+            }
+
+            if (stem.StartsWith("#", StringComparison.Ordinal))
+            {
+                stem = "_" + stem;
+            }
+
+            if (stem.Length > 40)
+            {
+                stem = stem.Substring(0, 40).TrimEnd('.', ' ');
+                if (string.IsNullOrWhiteSpace(stem))
+                {
+                    stem = "drawing";
+                }
+            }
+
+            byte[] pathBytes = Encoding.UTF8.GetBytes(normalized.ToLowerInvariant());
+            byte[] digest = SHA256.HashData(pathBytes);
+            string hash8 = Convert.ToHexString(digest).ToLowerInvariant().Substring(0, 8);
+            return stem + "-" + hash8;
+        }
 
         /// <summary>
         /// Validates a key and returns its trimmed form. <paramref name="error"/> is null on

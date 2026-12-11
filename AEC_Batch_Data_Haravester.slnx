@@ -1,5 +1,7 @@
 <Solution>
   <Project Path="AEC_Batch_Data_Haravester.Core/AEC_Batch_Data_Haravester.Core.csproj" />
+  <Project Path="AEC_Batch_Data_Haravester.Cli/AEC_Batch_Data_Haravester.Cli.csproj" />
   <Project Path="AEC_Batch_Data_Haravester/AEC_Batch_Data_Haravester.csproj" />
   <Project Path="tests/Harvest.Checks/Harvest.Checks.csproj" />
+  <Project Path="tests/Harvest.FixtureBuilder/Harvest.FixtureBuilder.csproj" />
 </Solution>

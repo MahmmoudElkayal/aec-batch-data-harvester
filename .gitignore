@@ -494,10 +494,11 @@ docs/autocad-2026/objectarx-toc.csv
 *.arx
 *.crx
 
-# Harvest run artifacts
+# Harvest run & packaging artifacts
 /Output/
 /Logs/
 /Input_DWGs/
+/dist/
 
 # Generated on every run, with a timestamp and an absolute NETLOAD path
 /Scripts/*.scr
