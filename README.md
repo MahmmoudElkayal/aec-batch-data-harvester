@@ -3,15 +3,19 @@
 [![ci](https://github.com/MahmmoudElkayal/aec-batch-data-harvester/actions/workflows/ci.yml/badge.svg)](https://github.com/MahmmoudElkayal/aec-batch-data-harvester/actions/workflows/ci.yml)
 
 Headless batch data extraction for AutoCAD 2026 drawings. Point it at a folder of DWGs and
-get two CSVs: one row per entity (blocks, polylines, lines, arcs, circles, text, solids) and
-one row per block attribute. No AutoCAD window, no dialogs, and no modification of the
-source files.
+get structured CSVs and optional JSON/NDJSON: by default, `Extracted_BOM.csv` (covering 12
+entity kinds: `Block`, `Polyline`, `Line`, `Arc`, `Circle`, `DBText`, `MText`, `Solid`,
+`Hatch`, `Dimension`, `Table`, and generic fallback `Curve`s) and `Extracted_Attributes.csv`
+(one row per block attribute), plus `Extracted_Tables.csv` automatically when tables are
+present, and opt-in `Extracted_Metadata.csv`, `Extracted_XData.csv`, and
+`Extracted_BOM.ndjson`. No AutoCAD window, no dialogs, and no modification of the source
+files.
 
-Built as an AutoCAD 2026 managed .NET plug-in that runs both inside the desktop product
-(`NETLOAD` + `Extract_BOM`) and inside **AutoCAD Core Console** (`accoreconsole.exe`), which
-is what makes unattended batch processing possible.
+Built as an AutoCAD 2026 managed .NET 10 plug-in that runs both inside the desktop product
+(`NETLOAD` + `Extract_BOM`) and inside **AutoCAD Core Console** (`accoreconsole.exe`),
+driven by either `RunPipeline.bat` or the native `.NET 10` CLI (`aec-harvest`).
 
-> **Release 1.0.0 (Schema 6).** Verified against the sample corpus (**6,748 entity rows and 219 attribute rows, 0 duplicates, 39–77 ms/drawing**), extended with `Dimension` and `Table` extractors (+ `Extracted_Tables.csv`), opt-in JSON/NDJSON (`AEC_HARVEST_JSON=1`), drawing metadata (`AEC_HARVEST_METADATA=1`), `XData`/`ExtensionDictionary` `Xrecord` extraction (`AEC_HARVEST_XDATA=1`), declarative config filtering (`AEC_HARVEST_CONFIG`), Autoloader `.bundle` packaging ([docs/packaging.md](docs/packaging.md)), and the native `.NET 10` CLI (`aec-harvest`). AEC vertical objects require that vertical's managed assemblies and are reported as explained proxies when absent.
+> **Release 1.0.0 (Schema 6).** Preserves the byte-identical 3-drawing golden baseline (**6,748 entity rows and 219 attribute rows, 0 duplicates, 39–77 ms/drawing**), extended with `Dimension` and `Table` extractors (+ `Extracted_Tables.csv`), opt-in JSON/NDJSON (`AEC_HARVEST_JSON=1`), drawing metadata (`AEC_HARVEST_METADATA=1`), `XData`/`ExtensionDictionary` `Xrecord` extraction (`AEC_HARVEST_XDATA=1`), declarative config filtering (`AEC_HARVEST_CONFIG`), Autoloader `.bundle` packaging ([docs/packaging.md](docs/packaging.md)), and the native `.NET 10` CLI (`aec-harvest`). AEC vertical objects require that vertical's managed assemblies and are reported as explained proxies when absent.
 
 ---
 
@@ -68,6 +72,31 @@ RunPipeline.bat /q           :: do not pause at the end
 only drawings without a complete result are harvested again. The merged CSV is always
 rebuilt from the per-drawing files, so it never contains a drawing twice.
 
+### Native .NET 10 CLI (`aec-harvest`)
+
+`AEC_Batch_Data_Haravester.Cli` builds `aec-harvest.exe`, which provides a pure `.NET 10` orchestrator and validation CLI alongside `RunPipeline.bat`:
+
+| Command | Purpose | Needs AutoCAD |
+|---|---|---|
+| `aec-harvest run` | Harvest DWGs via `accoreconsole.exe` chunks and merge outputs | Yes |
+| `aec-harvest manifest` | Discover DWGs in `Input_DWGs` and write `Output\manifest.txt` | No |
+| `aec-harvest merge` | Merge verified schema-6 `Output\_rows` files into `Output\Extracted_*` | No |
+| `aec-harvest check-golden` | Verify `tests\golden\summary.csv` hashes (or `--compare-output` vs `Output\`) | No |
+| `aec-harvest validate-config <path>` | Parse and validate a `harvest.config.json` filter/options file | No |
+| `aec-harvest --version` | Print `aec-harvest 1.0.0 (schema 6)` | No |
+
+Common `run` flags: `--root <dir>`, `--recurse` (`-r`), `--append`, `--parallel <1..16>`, `--chunk <n>`, `--timeout <s>`, `--config <path>`, `--nested`, `--json`, `--metadata`, `--xdata`, `--excel-safe`, `--bom`, `--trusted`, `--console <path>`, `--dll <path>`, `--manifest <path>`, `--script <path>`, and `--skip-merge`.
+
+```powershell
+# Harvest recursively with 4 parallel chunks and emit JSON, metadata, and XData:
+dotnet run --project AEC_Batch_Data_Haravester.Cli -c Release -- `
+  run --root . -r --parallel 4 --json --metadata --xdata
+
+# Harvest using a declarative config and verify against the golden baseline:
+aec-harvest run --root . --config harvest.config.example.json --trusted
+aec-harvest check-golden --compare-output
+```
+
 ### Environment switches
 
 | Variable | Effect |
@@ -91,6 +120,32 @@ The runner auto-detects the newest `Debug`/`Release` build, regenerates the Core
 script so the `NETLOAD` path can never go stale, logs every drawing to `Logs\`, and prints a
 processed / succeeded / failed summary.
 
+### Declarative configuration (`harvest.config.json`)
+
+Set `AEC_HARVEST_CONFIG=<path>` (or pass `--config <path>` to `aec-harvest run`) to filter entities/layers and set default switches in JSONC (comments and trailing commas allowed). See [harvest.config.example.json](harvest.config.example.json):
+
+```jsonc
+{
+  "includeEntityTypes": [],   // e.g. ["Block", "Dimension", "Table"]
+  "excludeEntityTypes": [],   // case-insensitive EntityType names
+  "includeLayers": [],        // whitelist of layer names
+  "excludeLayers": [],        // blacklist of layer names
+  "includePaperSpace": true,  // set false to harvest Model space only
+  "nested": false,
+  "excelSafe": false,
+  "utf8Bom": false,
+  "json": false,
+  "metadata": false,
+  "xdata": false
+}
+```
+
+Entity/layer filters and property names match case-insensitively, and explicit environment variables (`AEC_HARVEST_*=1` or `=0`) always take precedence over matching boolean defaults in the config file. Validate a config file offline before running a batch:
+
+```powershell
+aec-harvest validate-config harvest.config.example.json
+```
+
 ### Running a single drawing by hand
 
 ```bat
@@ -109,16 +164,16 @@ processed / succeeded / failed summary.
 | `Drawing` | source DWG file name |
 | `Space` | `Model` or `Paper` |
 | `EntityType` | `Block`, `Polyline`, `Line`, `Arc`, `Circle`, `DBText`, `MText`, `Solid`, `Hatch`, `Dimension`, `Table`, or a fallback curve named after its DXF type (`Ellipse`, `Spline`, `Ray`, `Xline`, `Polyline`, …) |
-| `Name` | block name; text content (`DBText`/`MText`); dimension override or style (`Dimension`); content summary (`Table`) |
+| `Name` | block name; text content (`DBText`/`MText`); dimension override text or style (`Dimension`); first non-empty cell or style + `(RxC)` (`Table`) |
 | `BlockDefinition` | resolved definition name (blocks only; dynamic blocks resolve through `DynamicBlockTableRecord`) |
 | `Layer` | object layer |
 | `Handle` | DWG handle, for traceability back to the drawing |
 | `Container` | block path that contains the row, `Name@Handle > Name@Handle`; blank at the top level |
 | `Depth` | number of block references above the row; `0` at the top level |
 | `IsXref` | `1` when the row is, or is inside, an external reference |
-| `X` `Y` `Z` | insertion point / centre / start point, per type, in drawing coordinates |
-| `Length` | curve length (polyline, line, arc, circle, fallback curves); blank where it has no meaning |
-| `Area` | enclosed area for a closed polyline, circle, closed curve or hatch; blank for open geometry |
+| `X` `Y` `Z` | insertion point / centre / start point / `AlignmentPoint` (`DBText`) / `TextPosition` (`Dimension`) / `Position` (`Table`), in drawing coordinates |
+| `Length` | curve length (`Polyline`, `Line`, `Arc`, `Circle`, fallback `Curve`s) or measured value for `Dimension` (drawing units; degrees for angular dimensions); blank where it has no meaning |
+| `Area` | enclosed area for a closed polyline, circle, closed curve, or `Hatch`, plus bounding area (`Width × Height`) for `Table`; blank for open geometry |
 | `Unit` `UnitCode` | drawing `INSUNITS`, on every row |
 
 ```csv
@@ -130,7 +185,7 @@ Floor Plan Sample.dwg,Model,Block,DR-36,DR-36,E-F-DOOR,6C,,0,0,2827.000,1911.000
 
 `Area` is the drawing's square unit (the square of `Unit`). It is filled only where the CAD
 engine defines one: a closed LWPOLYLINE, a circle, a closed curve such as a full ellipse or
-closed spline, and a HATCH. An open polyline is a route, not an enclosure, so its cell stays
+closed spline, and a HATCH, plus a `Table`'s bounding area (`Width × Height`). An open polyline is a route, not an enclosure, so its cell stays
 blank rather than becoming `0.000`.
 
 ### Curves and hatches the named extractors do not cover
@@ -188,6 +243,49 @@ Assembly Sample.dwg,12F5,,3,CE003902,0
 Text and attribute values are written on one physical line: a raw newline is rendered as the
 two characters `\n`, so the row count in the file, the status file and the supervisor agree.
 
+### `Output\Extracted_Tables.csv` — one row per non-empty table cell
+
+Emitted automatically whenever any harvested drawing contains AutoCAD `Table` entities (per-drawing `Output\_rows\<key>.tables.csv` merged into `Output\Extracted_Tables.csv`). Even with `AEC_HARVEST_NESTED=1`, `DrawingScanner` skips AutoCAD's internal `*T...` graphics block so table geometry is not duplicated.
+
+| Column | Meaning |
+|---|---|
+| `Drawing` | source DWG file name |
+| `EntityHandle` | handle of the owning `Table` entity — joins to `Extracted_BOM.csv` |
+| `Container` | block path of the owning table (`Name@Handle > ...`); blank at the top level |
+| `Row` | 0-based row index |
+| `Column` | 0-based column index |
+| `Text` | single-line cell text (`FormatOption.IgnoreMtextFormat`) |
+| `IsMerged` | `1` when the cell is the top-left anchor of a merged range (spanned continuation cells are omitted), otherwise `0` |
+
+### `Output\Extracted_Metadata.csv` & `_rows\<key>.metadata.json` (`AEC_HARVEST_METADATA=1` / `--metadata`)
+
+Writes one summary row per drawing to `Output\_rows\<key>.metadata.csv` (merged into `Output\Extracted_Metadata.csv`) plus a full structured JSON document at `Output\_rows\<key>.metadata.json`:
+
+- **CSV columns (17):** `Drawing`, `Unit`, `UnitCode`, `DwgVersion`, `Title`, `Subject`, `Author`, `LastSavedBy`, `RevisionNumber`, `LayerCount`, `LayoutCount`, `TextStyleCount`, `DimStyleCount`, `ExtMinX`, `ExtMinY`, `ExtMaxX`, `ExtMaxY`
+- **Companion JSON (`<key>.metadata.json`):** includes `layers` (`name`, `isOff`, `isFrozen`, `isLocked`, `isPlottable`, `color`, `linetype`, `description`), `layouts`, `textStyles`, `dimStyles`, `customProperties`, and 3D `extMin` / `extMax` objects
+
+### `Output\Extracted_XData.csv` (`AEC_HARVEST_XDATA=1` / `--xdata`)
+
+Extracts entity `XData` (`ResultBuffer`) and `ExtensionDictionary` `Xrecord` entries (recursing sub-dictionaries up to depth 3) into `Output\_rows\<key>.xdata.csv` and merged `Output\Extracted_XData.csv`:
+
+| Column | Meaning |
+|---|---|
+| `Drawing` | source DWG file name |
+| `EntityHandle` | handle of the owning entity |
+| `Container` | block path when extracted from inside a nested block or xref |
+| `Source` | `XData` or `Xrecord` |
+| `AppOrDict` | registered application name (`XData`) or slash-delimited dictionary/Xrecord path (`Xrecord`) |
+| `Index` | 0-based value index within the buffer/record |
+| `DxfCode` | numeric DXF group code |
+| `Value` | formatted single-line value (`Point3d`, `Point2d`, finite numbers, hex bytes, or string) |
+
+### `Output\Extracted_BOM.ndjson` & `_rows\<key>.json` (`AEC_HARVEST_JSON=1` / `--json`)
+
+Writes one single-line, BOM-less UTF-8 JSON document per drawing (`Output\_rows\<key>.json`) and concatenates verified documents into `Output\Extracted_BOM.ndjson`. Each document carries:
+
+- Drawing summary fields: `schema`, `tool`, `drawing`, `unit`, `unitCode`, `rowsWritten`, `attributesWritten`, `tableCellsWritten`, `customDataWritten`, `skipped`, `unsupported`
+- Arrays / nested objects: `entities`, `attributes`, `tableCells`, `customData`, and `metadata` (`null` unless `AEC_HARVEST_METADATA=1` / `--metadata` is also enabled)
+
 Each drawing also gets `Output\_status\<key>.ok` or `.fail` containing a one-line JSON
 verdict — this is what the runner uses for pass/fail, because Core Console's exit code is not
 reliable. The status key is `Stem-<8 hex of SHA256(lower-cased relative path)>` with
@@ -225,22 +323,23 @@ Proxies : 12 object(s) arrived as ACAD_PROXY_ENTITY.
 ## How it works
 
 ```
-RunPipeline.bat                         supervisor
-   ├─ build-manifest.ps1                key|path, one line per drawing
+RunPipeline.bat  /  aec-harvest run     supervisor
+   ├─ build-manifest.ps1 / ManifestBuilder   key|path, one line per drawing
    ├─ up to AEC_HARVEST_PARALLEL chunk processes at once
    │    └─ for each chunk of AEC_HARVEST_CHUNK drawings
    │         └─ accoreconsole.exe /s <generated .scr> /l en-US  (stdin closed immediately; side DBs opened read-only)
    │              └─ HarvestBatch     (one process, many side databases)
-   │                   ├─ read the chunk manifest
+   │                   ├─ read the chunk manifest & AEC_HARVEST_CONFIG filter
    │                   ├─ for each drawing: open as a side database
    │                   │    ├─ read-only Transaction
-   │                   │    ├─ model space, then every paper layout
-   │                   │    ├─ registry → extractor → entity rows + attribute rows
-   │                   │    └─ temp-then-rename both per-drawing files
-   │                   └─ write .ok only after the files exist
-   ├─ kill a chunk on AEC_HARVEST_TIMEOUT; mark its in-flight drawing .fail
-   ├─ combine the per-chunk _batch-<id>.json into _batch.json
-   └─ merge-rows.ps1                    only drawings with .ok, sorted, byte-identical
+   │                   │    ├─ model space, then every paper layout (if included)
+   │                   │    ├─ registry → extractors → entities, attributes, table cells
+   │                   │    ├─ optional DrawingMetadataReader & CustomDataReader
+   │                   │    └─ temp-then-rename per-drawing CSVs (.tables/.metadata/.xdata) & .json
+   │                   └─ write .ok only after all published files exist
+   ├─ kill a chunk on AEC_HARVEST_TIMEOUT; mark in-flight .fail & retry survivors
+   ├─ combine per-chunk _batch-<id>.json into _batch.json
+   └─ merge-rows.ps1 / OutputMerger     only schema-6 .ok drawings → Extracted_* CSVs & .ndjson
 ```
 
 Chunking exists because AutoCAD startup costs ~1.6 s while the work is ~40–80 ms per drawing:
@@ -292,6 +391,19 @@ These were found by testing, not by reading the docs:
     that were written somewhere else - every drawing reported as "no status file" even
     though each one had been harvested.
 
+## Packaging & trusted deployment
+
+Package the plug-in as an Autodesk Autoloader `.bundle` so both AutoCAD Desktop and Core Console can discover `Extract_BOM` and `HarvestBatch` via `LoadOnCommandInvocation="True"` without disabling `SECURELOAD`:
+
+```powershell
+dotnet build AEC_Batch_Data_Haravester.slnx -c Release
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-bundle.ps1
+# Optional Authenticode signing:
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-bundle.ps1 -SignCertThumbprint <SHA1_THUMBPRINT>
+```
+
+Deploy `dist\AEC_Batch_Data_Haravester.bundle` to `%ProgramData%\Autodesk\ApplicationPlugins\AEC_Batch_Data_Haravester.bundle`, add its `Contents\2026\` directory to `TRUSTEDPATHS` (or sign the DLLs), and run with `AEC_HARVEST_TRUSTED=1` or `aec-harvest run --trusted`. See [docs/packaging.md](docs/packaging.md) and [packaging/PackageContents.xml](packaging/PackageContents.xml) for details.
+
 ## Repository layout
 
 ```
@@ -322,24 +434,34 @@ docs/autocad-2026/                      study of the ObjectARX 2026 documentatio
                                         harvest-api-research.md (sources behind each gap)
 ```
 
-`docs/autocad-2026/README.md` is a full map of the AutoCAD 2026 / ObjectARX documentation:
+[docs/autocad-2026/README.md](docs/autocad-2026/README.md) is a full map of the AutoCAD 2026 / ObjectARX documentation:
 45,844 pages indexed, 29 managed namespaces → 18,925 reference pages, plus platform and
-execution-host constraints.
+execution-host constraints. For the full test suite breakdown and frozen baseline policy, see
+[tests/README.md](tests/README.md) and [tests/golden/README.md](tests/golden/README.md).
 
 ## Tests
 
 ```powershell
-# AutoCAD-free core checks (also runs in CI):
+# AutoCAD-free core checks, CLI checks & PowerShell self-tests (also runs in CI):
 dotnet build tests\Harvest.Checks\Harvest.Checks.csproj -c Release --nologo
 tests\Harvest.Checks\bin\Release\net10.0\Harvest.Checks.exe
 tests\Harvest.Checks\bin\Release\net10.0\Harvest.Checks.exe --self-test
+
+dotnet build AEC_Batch_Data_Haravester.Cli\AEC_Batch_Data_Haravester.Cli.csproj -c Release --nologo
+AEC_Batch_Data_Haravester.Cli\bin\Release\net10.0\aec-harvest.exe --version
+AEC_Batch_Data_Haravester.Cli\bin\Release\net10.0\aec-harvest.exe validate-config harvest.config.example.json
+AEC_Batch_Data_Haravester.Cli\bin\Release\net10.0\aec-harvest.exe check-golden
+
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-manifest.ps1 -SelfTest
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\merge-rows.ps1 -SelfTest
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-bundle.ps1 -SelfTest
 
 # Full solution build + AutoCAD Core Console end-to-end suites (requires AutoCAD 2026):
 dotnet build AEC_Batch_Data_Haravester.slnx -c Release --nologo
 powershell -File tools\test-batch-engine.ps1      # throughput, isolation, resume, timeout, parallel
 powershell -File tools\test-batch-integrity.ps1   # determinism, keys, .ok merge gate
 powershell -File tools\test-failure-paths.ps1     # unreadable DWG, unwritable output, recovery
-powershell -File tools\test-coverage.ps1          # census, attributes, join, paper space, nesting, area
+powershell -File tools\test-coverage.ps1          # census, attributes, join, dimensions, tables, JSON/metadata/XData, filters, CLI parity
 powershell -File tools\capture-golden.ps1 -SkipRun -Check
 ```
 
